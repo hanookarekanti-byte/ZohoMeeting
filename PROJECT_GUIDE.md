@@ -26,6 +26,14 @@ The main ingestion entry point is `main.py`. It invokes the shared processing
 workflow in `auto_main.py`; it does not require the separate legacy transcript
 and vectorization scripts.
 
+`Zoho_ASD_Test/` is a separate work-in-progress audiovisual experiment. It is
+not called by the root `main.py` or `auto_main.py`, and its outputs do not feed
+the current backend or frontend. The active canonical diarization remains
+audio-based WhisperX/Pyannote; the optional root `speaker_identification/`
+package is a distinct post-processing path. See
+[Zoho_ASD_Test/PROJECT_GUIDE.md](./Zoho_ASD_Test/PROJECT_GUIDE.md) for the
+experimental pipeline and its file-by-file inventory.
+
 ## Root files
 
 | File/folder | Purpose |
@@ -35,6 +43,7 @@ and vectorization scripts.
 | `fetch_meetings.py` | Auth0 client-credentials authentication and retrieval of the Zoho/Brain recording inventory. Used by `auto_main.py`. |
 | `project_config.py` | Loads local environment settings and selects data/cache directories and FFmpeg paths. |
 | `app.py` | FastAPI application for meeting discovery/selection, hybrid transcript retrieval, citation validation, Ollama answers, full-meeting summaries, decisions, and action items. |
+| `Zoho_ASD_Test/` | Isolated in-progress audiovisual speaker-identification experiment; not integrated into the active assistant. |
 | `requirements.txt` | Python dependency list for ingestion and backend. |
 | `.env.example` | Shareable settings template with placeholders. Copy to local `.env` and supply credentials privately. |
 | `env` / `.env` | Local-only configuration files; may contain credentials and must not be uploaded. |

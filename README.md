@@ -33,6 +33,131 @@ The project is intended to make meeting information faster to find and review.
 It supports human review; it does not replace the recording, transcript, or
 the user's judgment.
 
+## Project vision and current integration status
+
+The long-term vision is to make meeting transcripts more useful by combining
+reliable audio transcription and diarization with carefully validated visual
+evidence. The visual work is intended to help identify who is speaking when
+their webcam is on, and to investigate webcam-off cases without turning a
+microphone icon or other weak clue into a confirmed identity.
+
+There are currently two separate workflows:
+
+### Active multi-meeting workflow
+
+The root `main.py` starts the production ingestion path:
+
+```text
+main.py
+  -> auto_main.py
+  -> Zoho/Brain recording download and FFmpeg audio extraction
+  -> whisperx_full_diarization/run_pipeline.py
+  -> transcript passages and embeddings
+  -> app.py and frontend/
+```
+
+The canonical diarization in this path is based on audio. WhisperX transcribes
+and aligns words, and Pyannote assigns anonymous audio speaker IDs. These IDs
+are not participant names. The separate `speaker_identification/` package is
+an optional post-processing path; it is not the `Zoho_ASD_Test` pipeline.
+
+### In-progress audiovisual experiment: `Zoho_ASD_Test/`
+
+`Zoho_ASD_Test/main.py` is a standalone experiment that requires a source video
+through `--video`. It performs audio diarization, runs TalkNet/S3FD on video
+speech windows, reads visible participant-tile labels with OCR, and collects
+webcam/microphone state evidence. Webcam-off microphone evidence remains
+candidate-only; uncertain or conflicting results stay `Unknown`.
+
+**This experiment is not connected to the root `main.py`, `auto_main.py`, the
+backend, or the frontend.** It does not replace the active WhisperX/Pyannote
+path or change the canonical transcripts used by the assistant. Its code and
+tests are still in progress, and its outputs must be reviewed rather than
+treated as production identity results.
+
+Connecting it later is more than swapping one model for another: audio speaker
+IDs and TalkNet face-track IDs are different identifiers and must be joined
+using timestamped evidence. A future integration needs a tested adapter into
+the existing transcript/identity data format, explicit handling for webcam-on
+and webcam-off evidence, safe `Unknown` behavior, and corresponding backend/UI
+and regression tests. Until that work is completed and validated, the existing
+active workflow remains unchanged.
+
+## Repository and folder guide
+
+| Path | Purpose and status |
+|---|---|
+| `main.py` | Root entry point for processing pending Zoho/Brain recordings. |
+| `auto_main.py` | Active ingestion orchestration: download, audio extraction, diarization, passages, embeddings, and state. |
+| `fetch_meetings.py` | Zoho/Brain API authentication and recording inventory. |
+| `whisperx_full_diarization/` | Active chunked audio transcription, alignment, and speaker diarization implementation. |
+| `speaker_identification/` | Optional existing identity post-processing; separate from `Zoho_ASD_Test`. |
+| `Zoho_ASD_Test/` | Isolated work-in-progress audiovisual speaker-identification experiment; not wired into the assistant. See its `PROJECT_GUIDE.md` for a file-by-file inventory. |
+| `frontend/` | React/Vite user interface. |
+| `scripts/` | Supporting download, indexing, conversion, and transcription utilities; not all are part of the active path. |
+| `tests/` | Automated tests for the active backend and related components. |
+| `docs/` | Setup, hardware, and speaker-identity documentation. |
+| `videoExtraction/` | Standalone video extraction utilities and experiments. |
+| `data/` | Local recordings, transcripts, indexes, caches, and generated processing state; not source code. |
+| `backups/`, `deliverables/`, `experiments/` | Local archives, packaged outputs, and exploratory work; not required to run the active application. |
+| `.venv/`, `Zoho_ASD_Test/.venv-talknet/` | Local Python environments; recreate them rather than sharing them. |
+
+Important root files include `app.py` (FastAPI API and retrieval), `project_config.py`
+(local paths and runtime configuration), `requirements.txt` (root Python
+dependencies), `.env.example` (credential placeholders), `README.md` (setup
+and project vision), and `PROJECT_GUIDE.md` (detailed active-workflow file
+reference).
+
+## Model and external-tool guide
+
+Models and weights are downloaded or supplied locally; they are not source
+files and must not be committed with the project. The exact model configuration
+used by each workflow is:
+
+| Model/tool | Purpose | Workflow and setup notes |
+|---|---|---|
+| WhisperX ASR, default `base` | Converts meeting audio to words and timestamps. | Active root pipeline; `whisperx_full_diarization/run_pipeline.py` accepts `--model` and `--language`. The experimental ASD entry point currently loads `base` directly. |
+| WhisperX alignment model | Refines word-level timestamps for the detected/configured language. | Loaded by WhisperX; model choice depends on language and is cached locally. |
+| Pyannote diarization pipeline | Groups speech into anonymous audio speaker IDs. | Loaded through WhisperX's `DiarizationPipeline`; requires a private Hugging Face token and access to the checkpoint selected by the installed WhisperX/Pyannote stack. The checkpoint name is not explicitly pinned in the root pipeline code. |
+| `sentence-transformers/all-MiniLM-L6-v2` | Creates normalized 384-dimensional passage vectors for semantic retrieval. | Active root ingestion; cached/downloaded by SentenceTransformers. |
+| Ollama `qwen2.5:3b` | Generates chat answers, summaries, decisions, and action items from retrieved transcript context. | Active local backend; install and run Ollama separately. |
+| OpenCV Zoo YuNet | Locates faces; it does not recognize a person's identity. | Optional root `speaker_identification/` stage; model is downloaded and checksum-verified by `python -m speaker_identification.download_yunet`. |
+| TalkNet `pretrain_TalkSet.model` | Scores whether detected face tracks are active speakers. | `Zoho_ASD_Test`; the current speech-window runner requires CUDA. The weight is separate from the TalkNet source code. |
+| S3FD `sfd_face.pth` | Detects face boxes for TalkNet. | `Zoho_ASD_Test`; separate local checkpoint, not a participant-recognition model. |
+| PaddleOCR / optional EasyOCR | Reads names displayed in participant video tiles. | `Zoho_ASD_Test`; PaddleOCR is the default. EasyOCR is optional and its scores are not calibrated to PaddleOCR; without a validated cutoff its names remain candidates. |
+| Tesseract 5 | Reads participant labels and meeting mic/camera icons. | Installed separately from Python packages; used by the optional root identity path and the ASD webcam-state stage. |
+| FFmpeg / FFprobe | Extracts audio and reads/processes media streams. | External system tools, not machine-learning models; they must be on `PATH`. |
+
+The ASD code expects a separate `Zoho_ASD_Test/.venv-talknet` environment.
+`Zoho_ASD_Test/model/fast-asd/requirements.txt` lists dependencies for the
+TalkNet code, but it is not a complete locked environment for the entire ASD
+pipeline. The TalkNet checkpoint path in `demoTalkNet.py` is currently an
+absolute Windows path, so a different checkout location requires a path change.
+Before treating this experiment as portable, its complete dependencies and
+checkpoint locations need to be made reproducible and configurable.
+
+The main setup above is for the active root application. For ASD experiments,
+run from the project root and use a fresh output directory and an explicit
+source video:
+
+```powershell
+.\Zoho_ASD_Test\.venv-talknet\Scripts\python.exe `
+  .\Zoho_ASD_Test\main.py `
+  --video "D:\path\to\meeting.mp4" `
+  --output-dir ".\Zoho_ASD_Test\diarization\new_test_run" `
+  --duration-seconds 600
+```
+
+This command runs only the separate experiment; it does not connect it to the
+multi-meeting assistant. TalkNet requires a CUDA-capable setup. Keep source
+videos, generated run folders, checkpoints, virtual environments, `.env`, and
+the legacy `env` file out of source commits. `.env.example` contains placeholders
+and is the template to share. Review the root and nested `.gitignore` rules
+before staging: the ASD workspace includes generated folders and a nested Git
+checkout under `Zoho_ASD_Test/model/fast-asd`; the outer repository must
+explicitly decide whether that code is a submodule or vendored source before
+including it as a normal folder. Preserve its license and any local changes.
+
 ## Current limitations
 
 - Answer quality depends on audio quality, transcription accuracy, speaker
