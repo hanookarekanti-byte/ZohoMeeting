@@ -393,7 +393,18 @@ def vectorize_searchable_passages(searchable_path: Path, output_dir: Path, recor
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device_mode = os.getenv("ZOHOMEETINGIQ_DEVICE", "auto").strip().lower()
+    if device_mode not in {"auto", "cpu", "cuda"}:
+        raise ValueError("ZOHOMEETINGIQ_DEVICE must be auto, cpu, or cuda.")
+    if device_mode == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "ZOHOMEETINGIQ_DEVICE=cuda was requested, but CUDA is unavailable."
+        )
+    device = (
+        "cuda"
+        if device_mode != "cpu" and torch.cuda.is_available()
+        else "cpu"
+    )
     print(f"[EMBEDDING] Using device: {device}")
     model = SentenceTransformer(MODEL_NAME, device=device)
     try:
@@ -405,7 +416,7 @@ def vectorize_searchable_passages(searchable_path: Path, output_dir: Path, recor
             normalize_embeddings=True,
         ).astype(np.float32)
     except RuntimeError as exc:
-        if device != "cuda" or not any(
+        if device != "cuda" or device_mode != "auto" or not any(
             marker in str(exc).lower()
             for marker in ("cuda", "out of memory", "cublas", "cudnn")
         ):

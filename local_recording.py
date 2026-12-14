@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -145,30 +144,28 @@ def _local_title(filename: str) -> str:
     return title[:120] or "Local recording"
 
 
-def _process_local_video(video_path: Path) -> dict[str, object]:
-    import auto_main
+def _process_local_video(
+    video_path: Path,
+    progress_callback=None,
+) -> dict[str, object]:
+    from zoho_hybrid_pipeline import pipeline
 
     validate_video_file(video_path)
     content_hash = _sha256_file(video_path)
     recording_id = f"local_{content_hash}"
     title = _local_title(video_path.name)
-    output_dir = auto_main.make_processing_dir(recording_id)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    stored_video = output_dir / "original.mp4"
-
-    if stored_video.is_file():
-        if _sha256_file(stored_video) != content_hash:
-            raise FileExistsError(
-                f"Stored local video does not match recording ID {recording_id}."
-            )
-    else:
-        shutil.copy2(video_path, stored_video)
-
-    result = auto_main.process_recording(
+    result = pipeline.process_recording(
         {"id": recording_id, "topic": title},
         token="",
-        base_root=auto_main.RECORDINGS_ROOT,
+        source_video=video_path,
+        progress_callback=progress_callback,
     )
+    if result.get("status") not in {"processed", "skipped"}:
+        raise RuntimeError(
+            result.get("error")
+            or result.get("reason")
+            or "The local video did not complete processing."
+        )
     return {
         "recording_id": result["recording_id"],
         "title": result["title"],
@@ -177,15 +174,18 @@ def _process_local_video(video_path: Path) -> dict[str, object]:
     }
 
 
-def _process_selected_zoho_recording(recording_id: str) -> dict[str, object]:
-    import auto_main
+def _process_selected_zoho_recording(
+    recording_id: str,
+    progress_callback=None,
+) -> dict[str, object]:
+    from zoho_hybrid_pipeline import pipeline
 
-    token = auto_main.get_access_token()
-    _, recordings = auto_main.get_recordings(token)
+    token = pipeline.get_access_token()
+    _, recordings = pipeline.get_recordings(token)
     selected_recording = None
     for recording in recordings:
         try:
-            if auto_main.normalize_recording_id(recording) == recording_id:
+            if pipeline._recording_id(recording) == recording_id:
                 selected_recording = recording
                 break
         except ValueError:
@@ -196,10 +196,10 @@ def _process_selected_zoho_recording(recording_id: str) -> dict[str, object]:
             f"Selected Zoho recording {recording_id} was not found in the API inventory."
         )
 
-    result = auto_main.process_recording(
+    result = pipeline.process_recording(
         selected_recording,
         token=token,
-        base_root=auto_main.RECORDINGS_ROOT,
+        progress_callback=progress_callback,
     )
     return {
         "recording_id": result["recording_id"],
@@ -219,6 +219,13 @@ def create_processing_job(
         _jobs[job_id] = {
             "job_id": job_id,
             "status": "queued",
+            "progress_percent": 0,
+            "current_stage": "queued",
+            "stages": {
+                "diarization": "pending",
+                "clean_transcript": "pending",
+                "embeddings": "pending",
+            },
             "source": source,
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
@@ -246,27 +253,53 @@ def run_processing_job(
         if job is None:
             raise KeyError(f"Unknown processing job: {job_id}")
         job["status"] = "processing"
+        job["current_stage"] = "audio_preparation"
+        job["progress_percent"] = 2
 
     try:
+        def update_progress(event: dict) -> None:
+            stage = str(event.get("stage") or "").strip()
+            status = str(event.get("status") or "").strip()
+            progress_percent = int(event.get("progress_percent", 0))
+            with _jobs_lock:
+                job = _jobs[job_id]
+                job["current_stage"] = stage
+                job["progress_percent"] = max(
+                    int(job["progress_percent"]),
+                    min(99, max(0, progress_percent)),
+                )
+                if stage in job["stages"]:
+                    job["stages"][stage] = status
+
         with _processing_lock:
             if video_path is not None:
-                result = _process_local_video(video_path)
+                result = _process_local_video(video_path, update_progress)
             else:
                 if not fallback_recording_id:
                     raise ValueError("A selected Zoho recording ID is required for fallback.")
-                result = _process_selected_zoho_recording(fallback_recording_id)
+                result = _process_selected_zoho_recording(
+                    fallback_recording_id,
+                    progress_callback=update_progress,
+                )
                 result["fallback_used"] = True
                 result["fallback_reason"] = fallback_reason
 
         with _jobs_lock:
             job = _jobs[job_id]
             job["status"] = "completed"
+            job["current_stage"] = "complete"
+            job["progress_percent"] = 100
+            job["stages"] = {
+                stage: "completed"
+                for stage in job["stages"]
+            }
             job["result"] = result
     except Exception as exc:
         print(f"[LOCAL RECORDING][ERROR] Job {job_id} failed: {exc}")
         with _jobs_lock:
             job = _jobs[job_id]
             job["status"] = "failed"
+            job["current_stage"] = "failed"
             job["error"] = str(exc)
     finally:
         if cleanup_video_path and video_path is not None:
