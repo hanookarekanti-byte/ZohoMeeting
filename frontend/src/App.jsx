@@ -1,17 +1,25 @@
-﻿import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import { getSpeakerDisplayLabel } from "./speakerLabel.js";
+import { removeInlineTranscriptCitations } from "./chatPresentation.js";
 import SpeakerReviewView from "./SpeakerReviewView.jsx";
 import { API_BASE } from "./speakerReviewApi.js";
 import {
-  Activity,
+  ArrowUpRight,
   Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock3,
   FileText,
+  Layers3,
+  LoaderCircle,
   Menu,
   MessageSquare,
   Plus,
+  Pencil,
   FolderOpen,
+  Play,
   Send,
   Sparkles,
   Trash2,
@@ -23,6 +31,98 @@ import {
 } from "lucide-react";
 import "./App.css";
 
+const GLOBAL_MEETINGS_ID = "__all_meetings__";
+const CHAT_MEMORY_STORAGE_KEY = "zohomeetingiq.chat-memory.v1";
+const CHAT_HISTORY_LIMIT = 8;
+const EMPTY_MESSAGES = [];
+
+function createConversation(meetingId = GLOBAL_MEETINGS_ID) {
+  return {
+    id: crypto.randomUUID(),
+    title: "New conversation",
+    meetingId,
+    messages: [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+function createDeepDiveConversation(parentConversation, meetingId, meetingTitle) {
+  const now = Date.now();
+  return {
+    ...parentConversation,
+    id: crypto.randomUUID(),
+    title: `Deep dive: ${meetingTitle}`,
+    meetingId,
+    messages: parentConversation.messages.map((message) => ({ ...message })),
+    createdAt: now,
+    updatedAt: now,
+    parentConversationId: parentConversation.id,
+  };
+}
+
+function getTimestampSeconds(source) {
+  if (
+    source?.start !== null
+    && source?.start !== undefined
+    && Number.isFinite(Number(source.start))
+  ) {
+    return Math.max(0, Number(source.start));
+  }
+
+  const parts = String(source?.timestamp || "").split(":").map(Number);
+  if (parts.length === 2 || parts.length === 3) {
+    if (parts.every(Number.isFinite)) {
+      return parts.reduce((seconds, part) => seconds * 60 + part, 0);
+    }
+  }
+  return null;
+}
+
+function readChatMemory() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(CHAT_MEMORY_STORAGE_KEY) || "{}");
+    const conversations = Array.isArray(stored.conversations)
+      ? stored.conversations.filter((conversation) =>
+        conversation
+        && typeof conversation.id === "string"
+        && Array.isArray(conversation.messages)
+      )
+      : [];
+    if (conversations.length === 0) {
+      const conversation = createConversation();
+      return {
+        conversations: [conversation],
+        activeConversationId: conversation.id,
+        meetingTitleOverrides: {},
+      };
+    }
+
+    const activeConversationId = conversations.some(
+      (conversation) => conversation.id === stored.activeConversationId,
+    )
+      ? stored.activeConversationId
+      : conversations[0].id;
+    return {
+      conversations,
+      activeConversationId,
+      meetingTitleOverrides: (
+        stored.meetingTitleOverrides
+        && typeof stored.meetingTitleOverrides === "object"
+        && !Array.isArray(stored.meetingTitleOverrides)
+      ) ? stored.meetingTitleOverrides : {},
+    };
+  } catch (error) {
+    console.warn("Could not read locally saved meeting conversations.", error);
+    const conversation = createConversation();
+    return {
+      conversations: [conversation],
+      activeConversationId: conversation.id,
+      meetingTitleOverrides: {},
+    };
+  }
+}
+
 function getMeetingStatusLabel(meeting) {
   if (meeting?.status_label) return meeting.status_label;
   switch (meeting?.status) {
@@ -32,6 +132,54 @@ function getMeetingStatusLabel(meeting) {
     case "processing_failed": return "Processing failed";
     default: return "Not processed";
   }
+}
+
+function ProcessingProgress({ job }) {
+  if (!job) return null;
+
+  const stages = [
+    ["diarization", "Diarization"],
+    ["clean_transcript", "Clean transcript"],
+    ["embeddings", "Vector embeddings"],
+  ];
+
+  return (
+    <section className={`processing-progress ${job.status === "failed" ? "failed" : ""}`}>
+      <div className="processing-progress-heading">
+        <div>
+          <strong>{job.status === "completed" ? "Video ready" : "Processing your video"}</strong>
+          <span>{job.current_stage?.replaceAll("_", " ") || "Queued"}</span>
+        </div>
+        <b>{job.progress_percent || 0}%</b>
+      </div>
+      <div
+        className="progress-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={job.progress_percent || 0}
+        aria-label="Video processing progress"
+      >
+        <span style={{ width: `${job.progress_percent || 0}%` }} />
+      </div>
+      <div className="processing-stages">
+        {stages.map(([id, label]) => {
+          const status = job.stages?.[id] || "pending";
+          return (
+            <div className={`processing-stage ${status}`} key={id}>
+              {status === "completed"
+                ? <CheckCircle2 size={15} />
+                : status === "running"
+                  ? <LoaderCircle size={15} className="stage-spinner" />
+                  : <span className="stage-pip" />}
+              <span>{label}</span>
+            </div>
+          );
+        })}
+      </div>
+      {job.error && <p className="processing-error">{job.error}</p>}
+    </section>
+  );
 }
 
 function StructuredItems({ title, items, kind }) {
@@ -66,17 +214,36 @@ function StructuredItems({ title, items, kind }) {
 }
 
 function App() {
-  const [messages, setMessages] = useState([]);
+  const [initialMemory] = useState(readChatMemory);
+  const [conversations, setConversations] = useState(initialMemory.conversations);
+  const [activeConversationId, setActiveConversationId] = useState(
+    initialMemory.activeConversationId,
+  );
+  const activeConversation = conversations.find(
+    (conversation) => conversation.id === activeConversationId,
+  );
+  const messages = activeConversation?.messages || EMPTY_MESSAGES;
+  const [meetingTitleOverrides, setMeetingTitleOverrides] = useState(
+    initialMemory.meetingTitleOverrides,
+  );
   const [question, setQuestion] = useState("");
   const [loading, setLoading] = useState(false);
   const [backendOnline, setBackendOnline] = useState(false);
   const [expandedSources, setExpandedSources] = useState({});
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [conversationsExpanded, setConversationsExpanded] = useState(false);
   const [meetings, setMeetings] = useState([]);
-  const [selectedMeetingId, setSelectedMeetingId] = useState(null);
+  const [selectedMeetingId, setSelectedMeetingId] = useState(() => (
+    initialMemory.conversations.find(
+      (conversation) => conversation.id === initialMemory.activeConversationId,
+    )?.meetingId || GLOBAL_MEETINGS_ID
+  ));
   const [speakerReviewOpen, setSpeakerReviewOpen] = useState(false);
   const [uploadingRecording, setUploadingRecording] = useState(false);
   const [uploadNotice, setUploadNotice] = useState(null);
+  const [processingJob, setProcessingJob] = useState(null);
+  const [videoMoment, setVideoMoment] = useState(null);
+  const [videoPlaybackNotice, setVideoPlaybackNotice] = useState("");
 
   const chatAreaRef = useRef(null);
   const inputRef = useRef(null);
@@ -93,8 +260,20 @@ function App() {
   }, []);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(CHAT_MEMORY_STORAGE_KEY, JSON.stringify({
+        conversations,
+        activeConversationId,
+        meetingTitleOverrides,
+      }));
+    } catch (error) {
+      console.error("Could not save local meeting conversation memory.", error);
+    }
+  }, [conversations, activeConversationId, meetingTitleOverrides]);
+
+  useEffect(() => {
     const chatArea = chatAreaRef.current;
-    if (!chatArea) return;
+    if (!chatArea || messages.length === 0) return;
 
     chatArea.scrollTo({
       top: chatArea.scrollHeight,
@@ -122,29 +301,25 @@ function App() {
 
       if (list.length > 0) {
         setSelectedMeetingId((current) => {
+            if (preferredMeetingId === GLOBAL_MEETINGS_ID) return GLOBAL_MEETINGS_ID;
+          if (current === GLOBAL_MEETINGS_ID) return current;
           if (preferredMeetingId && list.some((meeting) => meeting.id === preferredMeetingId)) {
             return preferredMeetingId;
           }
           if (current && list.some((meeting) => meeting.id === current)) return current;
-          return (list.find((meeting) => meeting.chat_available) || list[0]).id;
+          return GLOBAL_MEETINGS_ID;
         });
       } else {
-        setSelectedMeetingId(null);
+        setSelectedMeetingId((current) => current || GLOBAL_MEETINGS_ID);
       }
     } catch {
       setMeetings([]);
-      setSelectedMeetingId(null);
+      setSelectedMeetingId((current) => current || GLOBAL_MEETINGS_ID);
     }
   }
 
-  async function selectMeeting(meetingId) {
-    if (!meetingId) return;
-
-    setSelectedMeetingId(meetingId);
-    setMessages([]);
-    setQuestion("");
-    setExpandedSources({});
-
+  async function selectBackendMeeting(meetingId) {
+    if (meetingId === GLOBAL_MEETINGS_ID) return;
     const meeting = meetings.find((item) => item.id === meetingId);
     if (!meeting?.chat_available) return;
 
@@ -155,8 +330,142 @@ function App() {
         body: JSON.stringify({ recording_id: meetingId }),
       });
     } catch {
-      // Ignore selection errors here; the backend will still use the selected recording on the next chat request.
+      // The chat request also specifies the meeting ID.
     }
+  }
+
+  function updateActiveMessages(updateMessages) {
+    setConversations((previous) => previous.map((conversation) => {
+      if (conversation.id !== activeConversationId) return conversation;
+      const nextMessages = typeof updateMessages === "function"
+        ? updateMessages(conversation.messages || [])
+        : updateMessages;
+      const firstQuestion = nextMessages.find((message) => message.role === "user")?.content;
+      return {
+        ...conversation,
+        title: conversation.title === "New conversation" && firstQuestion
+          ? `${firstQuestion.slice(0, 48)}${firstQuestion.length > 48 ? "..." : ""}`
+          : conversation.title,
+        meetingId: selectedMeetingId || GLOBAL_MEETINGS_ID,
+        messages: nextMessages,
+        updatedAt: Date.now(),
+      };
+    }));
+  }
+
+  function updateActiveConversationScope(meetingId) {
+    setSelectedMeetingId(meetingId);
+    setConversations((previous) => previous.map((conversation) => (
+      conversation.id === activeConversationId
+        ? { ...conversation, meetingId, updatedAt: Date.now() }
+        : conversation
+    )));
+  }
+
+  function openConversation(conversation) {
+    if (!conversation) return;
+    const meetingId = conversation.meetingId || GLOBAL_MEETINGS_ID;
+    setActiveConversationId(conversation.id);
+    setSelectedMeetingId(meetingId);
+    setQuestion("");
+    setExpandedSources({});
+    selectBackendMeeting(meetingId);
+  }
+
+  function openMeetingDeepDive(meetingId) {
+    if (!meetingId) return;
+    if (
+      selectedMeetingId !== GLOBAL_MEETINGS_ID
+      || !activeConversation
+      || activeConversation.messages.length === 0
+    ) {
+      selectMeeting(meetingId, { preserveMessages: true });
+      return;
+    }
+
+    const existingDeepDive = conversations.find((conversation) =>
+      conversation.parentConversationId === activeConversation.id
+      && conversation.meetingId === meetingId
+    );
+    if (existingDeepDive) {
+      const existingMessageIds = new Set(
+        existingDeepDive.messages.map((message) => message.id),
+      );
+      const newParentMessages = activeConversation.messages
+        .filter((message) => !existingMessageIds.has(message.id))
+        .map((message) => ({ ...message }));
+      const conversationToOpen = newParentMessages.length
+        ? {
+          ...existingDeepDive,
+          messages: [...existingDeepDive.messages, ...newParentMessages],
+          updatedAt: activeConversation.updatedAt,
+        }
+        : existingDeepDive;
+      if (newParentMessages.length) {
+        setConversations((previous) => previous.map((conversation) => (
+          conversation.id === existingDeepDive.id ? conversationToOpen : conversation
+        )));
+      }
+      openConversation(conversationToOpen);
+      return;
+    }
+
+    const meeting = meetings.find((item) => item.id === meetingId);
+    const meetingTitle = meetingTitleOverrides[meetingId]
+      || meeting?.title
+      || `Meeting ${meetingId.slice(-6)}`;
+    const conversation = createDeepDiveConversation(
+      activeConversation,
+      meetingId,
+      meetingTitle,
+    );
+    setConversations((previous) => [conversation, ...previous]);
+    setActiveConversationId(conversation.id);
+    setSelectedMeetingId(meetingId);
+    setQuestion("");
+    setExpandedSources({});
+    selectBackendMeeting(meetingId);
+  }
+
+  function selectMeeting(meetingId, { preserveMessages = false } = {}) {
+    if (!meetingId) return;
+
+    if (preserveMessages) {
+      updateActiveConversationScope(meetingId);
+      setQuestion("");
+      setExpandedSources({});
+      selectBackendMeeting(meetingId);
+      return;
+    }
+
+    if (meetingId === selectedMeetingId) return;
+
+    if (messages.length === 0) {
+      updateActiveConversationScope(meetingId);
+      setQuestion("");
+      setExpandedSources({});
+      selectBackendMeeting(meetingId);
+      return;
+    }
+
+    const existingConversation = conversations
+      .filter((conversation) =>
+        conversation.id !== activeConversationId
+        && (conversation.meetingId || GLOBAL_MEETINGS_ID) === meetingId
+      )
+      .sort((left, right) => right.updatedAt - left.updatedAt)[0];
+    if (existingConversation) {
+      openConversation(existingConversation);
+      return;
+    }
+
+    const conversation = createConversation(meetingId);
+    setConversations((previous) => [conversation, ...previous]);
+    setActiveConversationId(conversation.id);
+    setSelectedMeetingId(meetingId);
+    setQuestion("");
+    setExpandedSources({});
+    selectBackendMeeting(meetingId);
   }
 
   async function processLocalVideo(file = null) {
@@ -164,7 +473,11 @@ function App() {
 
     const formData = new FormData();
     if (file) formData.append("video", file, file.name);
-    if (selectedMeetingId && !selectedMeetingId.startsWith("local_")) {
+    if (
+      selectedMeetingId
+      && selectedMeetingId !== GLOBAL_MEETINGS_ID
+      && !selectedMeetingId.startsWith("local_")
+    ) {
       formData.append("fallback_recording_id", selectedMeetingId);
     }
 
@@ -195,6 +508,16 @@ function App() {
           ? "The local video was invalid. Processing the selected Zoho recording instead..."
           : "Processing the recording. Transcription and embedding generation may take several minutes...",
       });
+      setProcessingJob({
+        status: "queued",
+        progress_percent: 0,
+        current_stage: "queued",
+        stages: {
+          diarization: "pending",
+          clean_transcript: "pending",
+          embeddings: "pending",
+        },
+      });
 
       while (true) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -208,14 +531,14 @@ function App() {
         }
 
         const job = statusData.job;
+        setProcessingJob(job);
         if (job.status === "failed") {
           throw new Error(job.error || "Recording processing failed.");
         }
 
         if (job.status === "completed") {
           const result = job.result || {};
-          setMessages([]);
-          await loadMeetings(result.recording_id);
+          await loadMeetings(GLOBAL_MEETINGS_ID);
           setUploadNotice({
             kind: "success",
             message: job.fallback_used
@@ -251,12 +574,17 @@ function App() {
       content: currentQuestion,
     };
 
-    const previousHistory = messages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
+    const previousHistory = messages
+      .filter((message) => !message.error)
+      .slice(-CHAT_HISTORY_LIMIT)
+      .map((message) => ({
+        role: message.role,
+        content: message.role === "assistant"
+          ? removeInlineTranscriptCitations(message.content)
+          : message.content,
+      }));
 
-    setMessages((previous) => [...previous, userMessage]);
+    updateActiveMessages((previous) => [...previous, userMessage]);
     setQuestion("");
     setLoading(true);
     setExpandedSources({});
@@ -270,7 +598,9 @@ function App() {
         body: JSON.stringify({
           question: currentQuestion,
           history: previousHistory,
-          recording_id: selectedMeetingId,
+          recording_id: isGlobalChat ? null : selectedMeetingId,
+          scope: isGlobalChat ? "global" : "meeting",
+          meeting_title_overrides: meetingTitleOverrides,
         }),
       });
 
@@ -292,12 +622,13 @@ function App() {
           : null,
         decisions: Array.isArray(data.decisions) ? data.decisions : [],
         actionItems: Array.isArray(data.action_items) ? data.action_items : [],
+        matchedMeetings: Array.isArray(data.matched_meetings) ? data.matched_meetings : [],
       };
 
-      setMessages((previous) => [...previous, assistantMessage]);
+      updateActiveMessages((previous) => [...previous, assistantMessage]);
       setBackendOnline(true);
     } catch (error) {
-      setMessages((previous) => [
+      updateActiveMessages((previous) => [
         ...previous,
         {
           id: crypto.randomUUID(),
@@ -316,10 +647,48 @@ function App() {
   }
 
   function startNewChat() {
-    setMessages([]);
+    const conversation = createConversation(GLOBAL_MEETINGS_ID);
+    setConversations((previous) => [conversation, ...previous]);
+    setActiveConversationId(conversation.id);
+    setSelectedMeetingId(GLOBAL_MEETINGS_ID);
     setQuestion("");
     setExpandedSources({});
     inputRef.current?.focus();
+  }
+
+  function deleteConversation(conversationId) {
+    const conversation = conversations.find((item) => item.id === conversationId);
+    if (!conversation) return;
+    if (!window.confirm(`Delete "${conversation.title}" from local chat history?`)) return;
+
+    const remaining = conversations.filter((item) => item.id !== conversationId);
+    if (conversationId !== activeConversationId) {
+      setConversations(remaining);
+      return;
+    }
+
+    const nextConversation = remaining[0] || createConversation();
+    setConversations(remaining.length > 0 ? remaining : [nextConversation]);
+    setActiveConversationId(nextConversation.id);
+    setSelectedMeetingId(nextConversation.meetingId || GLOBAL_MEETINGS_ID);
+    setQuestion("");
+    setExpandedSources({});
+  }
+
+  function renameMeeting(meeting) {
+    const currentTitle = meetingTitleOverrides[meeting.id] || meeting.title;
+    const enteredTitle = window.prompt("Meeting name for this browser only:", currentTitle);
+    if (enteredTitle === null) return;
+    const title = enteredTitle.trim();
+    setMeetingTitleOverrides((previous) => {
+      const updated = { ...previous };
+      if (!title || title === meeting.title) {
+        delete updated[meeting.id];
+      } else {
+        updated[meeting.id] = title.slice(0, 120);
+      }
+      return updated;
+    });
   }
 
   function toggleSource(messageId, sourceIndex) {
@@ -331,20 +700,58 @@ function App() {
     }));
   }
 
-  const selectedMeeting = meetings.find((meeting) => meeting.id === selectedMeetingId) || meetings[0] || null;
-  const selectedMeetingReady = !!selectedMeeting?.chat_available;
-  const selectedMeetingStatus = getMeetingStatusLabel(selectedMeeting);
+  function openSourceMoment(source) {
+    const meetingId = source.meeting_id
+      || (selectedMeetingId !== GLOBAL_MEETINGS_ID ? selectedMeetingId : null);
+    const seconds = getTimestampSeconds(source);
+    if (!meetingId || seconds === null) return;
+
+    const meeting = meetings.find((item) => item.id === meetingId);
+    const title = meetingTitleOverrides[meetingId]
+      || meeting?.title
+      || source.meeting_title
+      || "Meeting";
+    setVideoPlaybackNotice("");
+    setVideoMoment({
+      meetingId,
+      title,
+      timestamp: source.timestamp || "00:00:00",
+      seconds,
+    });
+    openMeetingDeepDive(meetingId);
+  }
+
+  useEffect(() => {
+    if (!videoMoment) return undefined;
+    function closeOnEscape(event) {
+      if (event.key === "Escape") setVideoMoment(null);
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [videoMoment]);
+
+  const isGlobalChat = selectedMeetingId === GLOBAL_MEETINGS_ID;
+  const selectedMeeting = isGlobalChat
+    ? null
+    : meetings.find((meeting) => meeting.id === selectedMeetingId) || meetings[0] || null;
+  const selectedMeetingReady = isGlobalChat
+    ? meetings.some((meeting) => meeting.chat_available)
+    : !!selectedMeeting?.chat_available;
+  const selectedMeetingStatus = isGlobalChat
+    ? `${meetings.filter((meeting) => meeting.chat_available).length} processed videos searchable`
+    : getMeetingStatusLabel(selectedMeeting);
+  const parentConversation = activeConversation?.parentConversationId
+    ? conversations.find(
+      (conversation) => conversation.id === activeConversation.parentConversationId,
+    )
+    : null;
 
   return (
     <div className="app-shell">
       <aside className={`sidebar ${sidebarOpen ? "" : "sidebar-hidden"}`}>
         <div className="brand">
-          <div className="brand-icon">
-            <Activity size={23} />
-          </div>
           <div className="brand-text">
-            <h2>ZohoMeetingIQ</h2>
-            <span>Meeting intelligence</span>
+            <h2>Meeting<span>IQ</span></h2>
           </div>
           <button
             className="icon-button sidebar-close"
@@ -360,54 +767,138 @@ function App() {
           <span>New conversation</span>
         </button>
 
-        <div className="sidebar-section">
-          <span className="section-label">WORKSPACE</span>
-
-          {meetings.length > 0 ? (
-            meetings.map((meeting) => (
-              <button
-                key={meeting.id}
-                type="button"
-                className={`workspace-card ${selectedMeetingId === meeting.id ? "selected" : ""}`}
-                onClick={() => selectMeeting(meeting.id)}
-              >
-                <div className="workspace-icon">
-                  <Video size={19} />
-                </div>
-                <div className="workspace-info">
-                  <strong>{meeting.title || `Meeting ${meeting.id.slice(-4)}`}</strong>
-                  <span>{getMeetingStatusLabel(meeting)}</span>
-                </div>
-                <span className={`meeting-dot ${meeting.chat_available ? "meeting-ready" : "meeting-not-ready"}`} />
-              </button>
-            ))
-          ) : (
-            <div className="workspace-card empty">
-              <div className="workspace-icon">
-                <Video size={19} />
-              </div>
-              <div className="workspace-info">
-                <strong>No meetings loaded</strong>
-                <span>Process a recording first</span>
-              </div>
+        <div className="sidebar-section conversation-section">
+          <div className="section-heading">
+            <button
+              type="button"
+              className="section-toggle"
+              onClick={() => setConversationsExpanded((expanded) => !expanded)}
+              aria-expanded={conversationsExpanded}
+            >
+              {conversationsExpanded
+                ? <ChevronDown size={14} />
+                : <ChevronRight size={14} />}
+              <span className="section-label">CONVERSATIONS</span>
+              <small>{conversations.length}</small>
+            </button>
+          </div>
+          {conversationsExpanded && (
+            <div className="conversation-list">
+              {[...conversations]
+                .sort((left, right) => right.updatedAt - left.updatedAt)
+                .map((conversation) => {
+                  const conversationMeetingId = conversation.meetingId || GLOBAL_MEETINGS_ID;
+                  const meeting = meetings.find((item) => item.id === conversationMeetingId);
+                  const scopeLabel = conversationMeetingId === GLOBAL_MEETINGS_ID
+                    ? "All meetings"
+                    : meetingTitleOverrides[conversationMeetingId]
+                      || meeting?.title
+                      || `Meeting ${conversationMeetingId.slice(-6)}`;
+                  return (
+                    <div className="conversation-row" key={conversation.id}>
+                      <button
+                        type="button"
+                        className={`conversation-item ${activeConversationId === conversation.id ? "active" : ""}`}
+                        onClick={() => openConversation(conversation)}
+                        title={conversation.title}
+                      >
+                        <MessageSquare size={15} />
+                        <span>
+                          <strong>{conversation.title}</strong>
+                          <small>{scopeLabel}</small>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="conversation-delete"
+                        onClick={() => deleteConversation(conversation.id)}
+                        aria-label={`Delete ${conversation.title}`}
+                        title="Delete conversation"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
             </div>
           )}
         </div>
 
-        <div className="sidebar-section history-section">
-          <span className="section-label">CURRENT SESSION</span>
+        <div className="sidebar-section video-section">
+          <div className="section-heading">
+            <span className="section-label">VIDEOS</span>
+            <button
+              className="section-upload"
+              type="button"
+              onClick={() => localVideoInputRef.current?.click()}
+              disabled={!backendOnline || uploadingRecording}
+              title="Upload a meeting video"
+            >
+              <Upload size={13} />
+              Upload
+            </button>
+          </div>
 
-          {messages.length === 0 ? (
-            <div className="empty-history">
-              <MessageSquare size={17} />
-              <span>Your conversations will appear here.</span>
-            </div>
-          ) : (
-            <div className="history-item">
-              <MessageSquare size={16} />
-              <span>{messages.find((m) => m.role === "user")?.content || "Conversation"}</span>
-            </div>
-          )}
+          <div className="video-list-scroll">
+            <button
+              type="button"
+              className={`workspace-card global-workspace-card ${isGlobalChat ? "selected" : ""}`}
+              onClick={() => selectMeeting(GLOBAL_MEETINGS_ID)}
+            >
+              <div className="workspace-icon global-workspace-icon">
+                <Layers3 size={19} />
+              </div>
+              <div className="workspace-info">
+                <strong>All meetings</strong>
+                <span>{meetings.filter((meeting) => meeting.chat_available).length} ready to search together</span>
+              </div>
+              <span className={`meeting-dot ${meetings.some((meeting) => meeting.chat_available) ? "meeting-ready" : "meeting-not-ready"}`} />
+            </button>
+
+            {meetings.length > 0 ? (
+              meetings.map((meeting) => (
+                <div className="workspace-list-row" key={meeting.id}>
+                  <button
+                    type="button"
+                    className={`workspace-card ${selectedMeetingId === meeting.id ? "selected" : ""}`}
+                    onClick={() => selectMeeting(meeting.id)}
+                  >
+                    <div className="workspace-icon">
+                      <Video size={19} />
+                    </div>
+                    <div className="workspace-info">
+                      <strong>
+                        {meetingTitleOverrides[meeting.id]
+                          || meeting.title
+                          || `Meeting ${meeting.id.slice(-4)}`}
+                      </strong>
+                      <span>{getMeetingStatusLabel(meeting)}</span>
+                    </div>
+                    <span className={`meeting-dot ${meeting.chat_available ? "meeting-ready" : "meeting-not-ready"}`} />
+                  </button>
+                  <button
+                    type="button"
+                    className="meeting-rename-button"
+                    onClick={() => renameMeeting(meeting)}
+                    aria-label={`Rename ${meeting.title}`}
+                    title="Rename for this browser only"
+                  >
+                    <Pencil size={14} />
+                  </button>
+                </div>
+              ))
+            ) : (
+              <div className="workspace-card empty">
+                <div className="workspace-icon">
+                  <Video size={19} />
+                </div>
+                <div className="workspace-info">
+                  <strong>No meetings loaded</strong>
+                  <span>Process a recording first</span>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="sidebar-bottom">
@@ -441,15 +932,29 @@ function App() {
               </button>
             )}
 
-            <div className="mobile-brand">
-              <Sparkles size={19} />
-              <strong>ZohoMeetingIQ</strong>
+            <div className={`mobile-brand ${sidebarOpen ? "mobile-brand-hidden" : ""}`}>
+              <strong>Meeting<span>IQ</span></strong>
             </div>
 
             <div className="meeting-label">
               <span className="meeting-indicator" />
-              {selectedMeeting ? selectedMeeting.title : "No active meeting"}
+              {isGlobalChat
+                ? "All meetings"
+                : selectedMeeting
+                  ? meetingTitleOverrides[selectedMeeting.id] || selectedMeeting.title
+                  : "No active meeting"}
             </div>
+            {parentConversation && (
+              <button
+                type="button"
+                className="deep-dive-return-button"
+                onClick={() => openConversation(parentConversation)}
+                title="Return to the original global conversation"
+              >
+                <Layers3 size={14} />
+                Back to global chat
+              </button>
+            )}
           </div>
 
           <div className="topbar-right">
@@ -488,13 +993,18 @@ function App() {
               {backendOnline ? "System online" : "System offline"}
             </span>
 
-            <button className="icon-button" onClick={startNewChat} title="Clear conversation">
+            <button
+              className="icon-button"
+              onClick={() => deleteConversation(activeConversationId)}
+              title="Delete conversation"
+              aria-label="Delete conversation"
+            >
               <Trash2 size={18} />
             </button>
             <button
               className={`review-mode-toggle ${speakerReviewOpen ? "active" : ""}`}
               type="button"
-              disabled={!selectedMeetingId}
+              disabled={!selectedMeeting || isGlobalChat || selectedMeeting.record_type === "hybrid"}
               onClick={() => setSpeakerReviewOpen((open) => !open)}
             >
               <FileText size={16} />
@@ -511,7 +1021,11 @@ function App() {
           />
         ) : (
           <>
-        <section className="chat-area" ref={chatAreaRef} aria-live="polite">
+        <section
+          className={`chat-area ${messages.length === 0 ? "chat-area-empty" : ""}`}
+          ref={chatAreaRef}
+          aria-live="polite"
+        >
           {uploadNotice && (
             <div
               className={`local-upload-notice ${uploadNotice.kind}`}
@@ -520,28 +1034,42 @@ function App() {
               {uploadNotice.message}
             </div>
           )}
+          {processingJob && (uploadingRecording || processingJob.status === "failed") && (
+            <ProcessingProgress job={processingJob} />
+          )}
           {messages.length === 0 ? (
             <div className="welcome-screen">
-              <div className="welcome-icon">
-                <div className="welcome-icon-inner">
-                  <Sparkles size={32} />
-                </div>
+              <div className="welcome-wave-scene" aria-hidden="true">
+                <span className="welcome-wave-band" />
+                <span className="welcome-wave-band" />
+                <span className="welcome-wave-band" />
               </div>
 
               <div className="welcome-eyebrow">
-                <span /> YOUR AI MEETING ASSISTANT
+                <span /> {isGlobalChat ? "YOUR MEETING MEMORY" : "YOUR AI MEETING ASSISTANT"}
               </div>
 
-              <h1>
+              <h1 className="welcome-title">
                 Your meetings.
                 <br />
                 <span>Understood.</span>
               </h1>
 
               <p className="welcome-description">
-                Ask questions about your recorded meeting. Find important
-                discussions, decisions and details with precise timestamps.
+                {isGlobalChat
+                  ? "Ask across every processed video. Find which meeting covered a topic, then open it to continue with focused questions."
+                  : "Ask questions about your recorded meeting. Find important discussions, decisions and details with precise timestamps."}
               </p>
+
+              {isGlobalChat && (
+                <div className={`meeting-status-card ${selectedMeetingReady ? "meeting-status-success" : "meeting-status-warning"}`}>
+                  <div className={`meeting-status-indicator ${selectedMeetingReady ? "meeting-ready" : "meeting-not-ready"}`} />
+                  <div>
+                    <strong>{selectedMeetingStatus}</strong>
+                    <p>Global chat searches the transcript embeddings across all ready videos and points you to the matching meeting.</p>
+                  </div>
+                </div>
+              )}
 
               {selectedMeeting && (
                 <div className={`meeting-status-card ${selectedMeetingReady ? "meeting-status-success" : "meeting-status-warning"}`}>
@@ -610,7 +1138,7 @@ function App() {
 
                   <div className="message-content">
                     <div className="message-author">
-                      {message.role === "user" ? "You" : "ZohoMeetingIQ"}
+                      {message.role === "user" ? "You" : "MeetingIQ"}
                       {message.role === "assistant" && !message.error && (
                         <span className="ai-label">AI GENERATED</span>
                       )}
@@ -618,7 +1146,9 @@ function App() {
 
                     <div className={`message-bubble ${message.error ? "error-bubble" : ""}`}>
                       {message.role === "assistant" ? (
-                        <ReactMarkdown>{message.content}</ReactMarkdown>
+                        <ReactMarkdown>
+                          {removeInlineTranscriptCitations(message.content)}
+                        </ReactMarkdown>
                       ) : (
                         <p>{message.content}</p>
                       )}
@@ -651,6 +1181,29 @@ function App() {
                     )}
 
                     {message.role === "assistant" && message.sources?.length > 0 && (
+                      <>
+                      {message.matchedMeetings?.length > 0 && (
+                        <div className="matched-meetings">
+                          <div className="sources-heading">
+                            <Layers3 size={16} />
+                            <strong>Meetings that match</strong>
+                          </div>
+                          <div className="matched-meeting-list">
+                            {message.matchedMeetings.map((meeting) => (
+                              <button
+                                type="button"
+                                className="matched-meeting-card"
+                                key={meeting.id}
+                                onClick={() => openMeetingDeepDive(meeting.id)}
+                              >
+                                <span className="matched-meeting-icon"><Video size={16} /></span>
+                                <span><strong>{meeting.title}</strong><small>{meeting.passage_count} relevant moments</small></span>
+                                <ArrowUpRight size={16} />
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       <div className="sources-panel">
                         <div className="sources-heading">
                           <Clock3 size={16} />
@@ -663,6 +1216,7 @@ function App() {
                             const sourceKey = `${message.id}-${index}`;
                             const expanded = !!expandedSources[sourceKey];
                             const identityLabel = getSpeakerDisplayLabel(source);
+                            const sourceSeconds = getTimestampSeconds(source);
 
                             return (
                               <div className="source-item" key={sourceKey}>
@@ -673,14 +1227,12 @@ function App() {
                                   <span className="timestamp-chip">
                                     {source.timestamp || "Timestamp unavailable"}
                                   </span>
+                                  {source.meeting_title && (
+                                    <span className="source-meeting-title">{source.meeting_title}</span>
+                                  )}
                                   <span className="source-identity">
                                     {identityLabel}
                                   </span>
-                                  {source.identity_status && source.identity_status !== "UNKNOWN" && (
-                                    <span className="source-identity-status">
-                                      {source.identity_status}
-                                    </span>
-                                  )}
                                   <span className="source-preview">
                                     {source.text}
                                   </span>
@@ -694,11 +1246,21 @@ function App() {
                                     {source.text}
                                   </div>
                                 )}
+                                {source.meeting_id && sourceSeconds !== null && (
+                                  <button
+                                    className="source-meeting-link"
+                                    type="button"
+                                    onClick={() => openSourceMoment(source)}
+                                  >
+                                    Play from this moment <Play size={13} />
+                                  </button>
+                                )}
                               </div>
                             );
                           })}
                         </div>
                       </div>
+                      </>
                     )}
                   </div>
                 </article>
@@ -710,7 +1272,7 @@ function App() {
                     <Bot size={19} />
                   </div>
                   <div className="message-content">
-                    <div className="message-author">ZohoMeetingIQ</div>
+                    <div className="message-author">MeetingIQ</div>
                     <div className="typing-bubble">
                       <span />
                       <span />
@@ -738,9 +1300,11 @@ function App() {
                 }
               }}
               placeholder={loading
-                ? "ZohoMeetingIQ is preparing your answer..."
+                ? "MeetingIQ is preparing your answer..."
                 : selectedMeetingReady
-                  ? `Ask anything about ${selectedMeeting.title}...`
+                  ? isGlobalChat
+                    ? "Ask across all processed meetings..."
+                    : `Ask anything about ${selectedMeeting.title}...`
                   : "Select a processed meeting to start chatting..."}
               rows={1}
               disabled={loading || !selectedMeetingId || !selectedMeetingReady}
@@ -764,6 +1328,73 @@ function App() {
           </>
         )}
       </main>
+      {videoMoment && (
+        <div
+          className="video-moment-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setVideoMoment(null);
+          }}
+        >
+          <section
+            className="video-moment-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="video-moment-title"
+          >
+            <header className="video-moment-header">
+              <div>
+                <h2 id="video-moment-title">{videoMoment.title}</h2>
+                <span>Playing from {videoMoment.timestamp}</span>
+              </div>
+              <button
+                className="icon-button"
+                type="button"
+                onClick={() => setVideoMoment(null)}
+                aria-label="Close video"
+                title="Close video"
+              >
+                <X size={18} />
+              </button>
+            </header>
+            <video
+              key={videoMoment.meetingId}
+              className="video-moment-player"
+              src={`${API_BASE}/api/meetings/${encodeURIComponent(videoMoment.meetingId)}/video`}
+              controls
+              autoPlay
+              playsInline
+              preload="metadata"
+              onLoadedMetadata={(event) => {
+                const player = event.currentTarget;
+                if (
+                  Number.isFinite(player.duration)
+                  && videoMoment.seconds >= player.duration
+                ) {
+                  setVideoPlaybackNotice(
+                    "This transcript timestamp is beyond the available video duration.",
+                  );
+                  return;
+                }
+                player.currentTime = videoMoment.seconds;
+                player.play().then(
+                  () => setVideoPlaybackNotice(""),
+                  () => setVideoPlaybackNotice(
+                    "The video is positioned at this moment. Press Play to start.",
+                  ),
+                );
+              }}
+              onError={() => setVideoPlaybackNotice(
+                "The original video is unavailable for this meeting.",
+              )}
+            />
+            {videoPlaybackNotice && (
+              <p className="video-moment-notice" role="status">
+                {videoPlaybackNotice}
+              </p>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

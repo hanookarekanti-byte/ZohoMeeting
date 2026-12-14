@@ -1,0 +1,11 @@
+# Dependencies for the timestamped webcam-on/off enrichment stage.
+# Install the platform-appropriate PyTorch and PaddlePaddle builds separately;
+# see README.md for GPU and CPU setup.
+numpy==2.3.5
+scipy==1.17.1
+opencv-python==4.10.0.84
+python-speech-features==0.6
+scenedetect==0.6.2
+pandas==2.2.3
+tqdm==4.67.1
+paddleocr==3.7.0

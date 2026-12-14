@@ -133,8 +133,8 @@ class ExtractionTests(unittest.TestCase):
             app.diarized_speaker_ids = old_speakers
             app.speaker_identity_map = old_identity_map
 
-        self.assertIn("[00:01:15 | SPEAKER_02]", accepted)
-        self.assertIn("SPEAKER_02", accepted)
+        self.assertIn("[00:01:15 | Participant speaking]", accepted)
+        self.assertNotIn("SPEAKER_02", accepted)
         self.assertIn("couldn't verify", rejected)
 
 

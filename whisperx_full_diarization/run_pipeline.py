@@ -95,8 +95,20 @@ torch.serialization.add_safe_globals([ListConfig, ContainerMetadata, typing.Any,
 import whisperx
 from whisperx.diarize import DiarizationPipeline
 
-# Select GPU when available; otherwise use CPU.
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# Prefer a working GPU, allow a CPU-only install, and support an explicit CPU
+# override for machines with limited GPU memory.
+DEVICE_MODE = os.getenv("ZOHOMEETINGIQ_DEVICE", "auto").strip().lower()
+if DEVICE_MODE not in {"auto", "cpu", "cuda"}:
+    raise ValueError("ZOHOMEETINGIQ_DEVICE must be auto, cpu, or cuda.")
+if DEVICE_MODE == "cuda" and not torch.cuda.is_available():
+    raise RuntimeError(
+        "ZOHOMEETINGIQ_DEVICE=cuda was requested, but CUDA is unavailable."
+    )
+DEVICE = (
+    "cuda"
+    if DEVICE_MODE != "cpu" and torch.cuda.is_available()
+    else "cpu"
+)
 COMPUTE_TYPE = "float16" if DEVICE == "cuda" else "int8"
 
 
@@ -1255,7 +1267,11 @@ def run_pipeline(args):
         )
 
     except Exception as exc:
-        if DEVICE != "cuda" or not is_cuda_failure(exc):
+        if (
+            DEVICE != "cuda"
+            or DEVICE_MODE != "auto"
+            or not is_cuda_failure(exc)
+        ):
             raise
 
         print(
@@ -1314,7 +1330,11 @@ def run_pipeline(args):
             )
 
         except Exception as exc:
-            if DEVICE != "cuda" or not is_cuda_failure(exc):
+            if (
+                DEVICE != "cuda"
+                or DEVICE_MODE != "auto"
+                or not is_cuda_failure(exc)
+            ):
                 raise
 
             print(

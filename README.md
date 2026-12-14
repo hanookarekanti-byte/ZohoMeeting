@@ -1,18 +1,19 @@
 # ZohoMeetingIQ Multi-Meeting Assistant
 
-ZohoMeetingIQ fetches meeting recordings from the configured Zoho/Brain API,
-transcribes and diarizes their audio, builds searchable transcript passages
-and sentence embeddings, then provides a local chat interface for querying
-the processed meetings.
+ZohoMeetingIQ processes Zoho recordings and local MP4 uploads into diarized,
+speaker-labeled transcripts and searchable embeddings. Its global chat searches
+all ready meetings, cites the meeting and timestamp behind each answer, and lets
+you open a match for meeting-specific follow-up questions.
 
 The application has three parts:
 
-1. **Ingestion** — API inventory, recording download, audio extraction,
-   WhisperX transcription and diarization, passage creation, and embeddings.
-2. **Backend** — FastAPI meeting selection, hybrid transcript retrieval,
-   evidence-grounded answers, summaries, decisions, and action items.
-3. **Frontend** — React/Vite user interface for selecting meetings and
-   chatting with their transcripts.
+1. **Ingestion** — Zoho API downloads or local MP4 uploads, WhisperX
+   transcription/diarization, the webcam-on/off hybrid stage, clean transcript
+   creation, and embeddings.
+2. **Backend** — FastAPI processing progress, meeting selection, single-meeting
+   and cross-meeting hybrid retrieval, citations, and local Ollama answers.
+3. **Frontend** — React/Vite video library, upload progress, global chat, and
+   meeting-specific follow-up chat.
 
 ## Problem addressed
 
@@ -32,6 +33,99 @@ check generated answers against the transcript.
 The project is intended to make meeting information faster to find and review.
 It supports human review; it does not replace the recording, transcript, or
 the user's judgment.
+
+## End-to-end workflow
+
+The Zoho ingestion entry point and the UI's selected-Zoho workflow use the same
+pipeline:
+
+```text
+Zoho/Brain API inventory and download
+  -> FFmpeg audio extraction
+  -> WhisperX transcription, alignment, and Pyannote diarization
+  -> timestamped diarization JSON
+  -> webcamONOFF visual/OCR evidence, using those diarization timestamps
+  -> clean named transcript and searchable passages
+  -> SentenceTransformer embeddings
+  -> FastAPI retrieval (top passages + keyword/semantic ranking)
+  -> Ollama answer generation with transcript citations
+  -> React/Vite frontend
+```
+
+The full pipeline is implemented by `zoho_hybrid_pipeline/pipeline.py` and is
+started with `python main.py`. Local MP4 uploads use the same processing stages
+without the Zoho download step. The webcam-on/off code is required runtime
+source even though its current folder is named `Zoho_ASD_Test`; only the
+specific active runner, its dependencies, model source, and required tests
+belong in a clean source release. Unrelated experiments, sample recordings,
+outputs, local environments, and weights do not.
+
+Speaker diarization IDs and TalkNet face-track IDs are different identifiers;
+the hybrid stage matches them using timestamped evidence. Automatically
+detected names remain evidence-based suggestions, not guaranteed verified
+identities. Uncertain or conflicting results should remain `Unknown`.
+
+## Repository and folder guide
+
+| Path | Purpose and status |
+|---|---|
+| `main.py` | Root entry point for the complete Zoho-to-search hybrid pipeline. |
+| `zoho_hybrid_pipeline/` | Zoho download, WhisperX diarization, webcam-on/off orchestration, transcript validation, passages, and indexing. |
+| `auto_main.py` | Shared searchable-passage embedding helper and legacy ingestion utilities. |
+| `fetch_meetings.py` | Zoho/Brain API authentication and recording inventory. |
+| `whisperx_full_diarization/` | Active chunked audio transcription, alignment, and speaker diarization implementation. |
+| `Zoho_ASD_Test/webcamONOFF/` | Active hybrid identity runner that consumes the WhisperX timestamped diarization file. |
+| `Zoho_ASD_Test/TalkNetUse/` and `Zoho_ASD_Test/model/fast-asd/talknet/` | Runtime code used by the active hybrid runner; model weights are downloaded separately. |
+| `Zoho_ASD_Test/webcamoff/` | Active OCR/microphone-state fallback for unresolved diarization turns. |
+| `speaker_identification/` | Speaker identity confirmation and related API support. |
+| `frontend/` | React/Vite user interface. |
+| `scripts/download_zoho_recording.py` | Download helper used by the active Zoho ingestion pipeline. |
+| `tests/` and `zoho_hybrid_pipeline/tests/` | Backend, ingestion, and active pipeline regression tests. |
+| `docs/` | Setup, hardware, and speaker-identity documentation. |
+| `data/` | Local recordings, transcripts, indexes, caches, and generated processing state; not source code. |
+| `backups/`, `deliverables/`, `experiments/`, `videoExtraction/` | Archives or separate experiments; excluded from the clean application source release. |
+| `.venv/`, `Zoho_ASD_Test/.venv-talknet/` | Local Python environments; recreate them rather than sharing them. |
+
+Important root files include `app.py` (FastAPI API and retrieval), `project_config.py`
+(local paths and runtime configuration), `requirements.txt` (root Python
+dependencies), `.env.example` (credential placeholders), `README.md` (setup
+and project vision), and `PROJECT_GUIDE.md` (detailed active-workflow file
+reference).
+
+## Model and external-tool guide
+
+Models and weights are downloaded or supplied locally; they are not source
+files and must not be committed with the project. The exact model configuration
+used by each workflow is:
+
+| Model/tool | Purpose | Workflow and setup notes |
+|---|---|---|
+| WhisperX ASR, default `base` | Converts meeting audio to words and timestamps. | Active pipeline; `whisperx_full_diarization/run_pipeline.py` accepts `--model` and `--language`. |
+| WhisperX alignment model | Refines word-level timestamps for the detected/configured language. | Loaded by WhisperX; model choice depends on language and is cached locally. |
+| Pyannote diarization pipeline | Groups speech into anonymous audio speaker IDs. | Loaded through WhisperX's `DiarizationPipeline`; requires a private Hugging Face token and access to the checkpoint selected by the installed WhisperX/Pyannote stack. The checkpoint name is not explicitly pinned in the root pipeline code. |
+| `sentence-transformers/all-MiniLM-L6-v2` | Creates normalized 384-dimensional passage vectors for semantic retrieval. | Active ingestion; cached/downloaded by SentenceTransformers. |
+| Ollama `qwen2.5:3b` | Generates chat answers, summaries, decisions, and action items from retrieved transcript context. | Active local backend; install and run Ollama separately. |
+| OpenCV Zoo YuNet | Locates faces; it does not recognize a person's identity. | Optional root `speaker_identification/` stage; model is downloaded and checksum-verified by `python -m speaker_identification.download_yunet`. |
+| TalkNet `pretrain_TalkSet.model` | Scores whether detected face tracks are active speakers. | Active webcam-on/off stage; the checkpoint is separate from source and TalkNet can use CPU when CUDA is unavailable or fails. |
+| S3FD `sfd_face.pth` | Detects face boxes for TalkNet. | Active webcam-on/off stage; separate local checkpoint, not a participant-recognition model. |
+| PaddleOCR | Reads names displayed in participant video tiles. | Active hybrid stage. OCR output is evidence, not proof of identity. |
+| Tesseract 5 | Reads participant labels in the optional separate identity workflow. | Not required for the primary Zoho-to-chat hybrid pipeline. |
+| FFmpeg / FFprobe | Extracts audio and reads/processes media streams. | External system tools, not machine-learning models; they must be on `PATH`. |
+
+The hybrid stage uses a dedicated `.venv-talknet` environment by default. Its
+interpreter is configurable with `ZOHOMEETINGIQ_TALKNET_PYTHON`; the optional
+webcam-off subprocess uses that same interpreter unless
+`ZOHOMEETINGIQ_WEBCAMOFF_PYTHON` is set. This avoids Windows-only paths and
+avoids requiring a third Python environment. Install its Python dependencies
+from `requirements-hybrid.txt` after installing the appropriate PyTorch and
+PaddlePaddle builds for the operating system and GPU.
+
+The hybrid runner is invoked by `zoho_hybrid_pipeline`; do not run the
+experimental entry points for the normal application. Source recordings,
+generated outputs, checkpoints, virtual environments, `.env`, and the legacy
+`env` file are local-only. Keep only the active hybrid modules and their
+required licensed model source in a source release; exclude unrelated
+experiments and generated files.
 
 ## Current limitations
 
@@ -61,7 +155,7 @@ the user's judgment.
 - Node.js 20.19+ or 22.12+ and npm
 - FFmpeg including `ffmpeg.exe` and `ffprobe.exe`, available on `PATH` or
   discoverable through `project_config`
-- Tesseract 5 with English trained data for participant-label OCR
+- Tesseract 5 only if using the optional `speaker_identification/` workflow
 - Ollama installed and running locally
 - Organization-provided API/Auth0 credentials
 - Hugging Face token with access to the diarization model used by WhisperX
@@ -88,6 +182,53 @@ python -m pip install --force-reinstall torch==2.8.0+cu128 torchvision==0.23.0+c
 python -m pip install -r requirements.txt
 ```
 
+Create the hybrid-stage environment as well. This runner uses Torch, TalkNet,
+and PaddleOCR, and is intentionally isolated from the backend environment:
+
+```powershell
+py -3.11 -m venv .\Zoho_ASD_Test\.venv-talknet
+$hybridPython = ".\Zoho_ASD_Test\.venv-talknet\Scripts\python.exe"
+& $hybridPython -m pip install --upgrade pip setuptools wheel
+
+# Example NVIDIA Windows install; use the build that matches the actual OS,
+# NVIDIA driver, and CUDA support on the target machine.
+& $hybridPython -m pip install --force-reinstall torch==2.8.0+cu128 torchvision==0.23.0+cu128 torchaudio==2.8.0+cu128 --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple
+
+# The CPU PaddlePaddle package provides OCR fallback on any machine.
+& $hybridPython -m pip install paddlepaddle==3.2.0
+& $hybridPython -m pip install -r requirements-hybrid.txt
+```
+
+For a CPU-only computer, install CPU PyTorch in both environments before the
+requirements files:
+
+```powershell
+python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+& $hybridPython -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+```
+
+For an NVIDIA GPU, install the CUDA-enabled PyTorch wheels in both environments
+that match the driver and operating system. The CUDA 12.8 command above is the
+project's tested Windows example, not a universal command for every GPU or
+Linux server. The PaddlePaddle CPU package keeps OCR available on all machines;
+an optional PaddlePaddle GPU build must match the machine's supported CUDA
+environment.
+
+Download the TalkNet and S3FD checkpoints separately; do not commit them:
+
+```powershell
+python -m pip install gdown
+$talknetDir = ".\Zoho_ASD_Test\model\fast-asd\talknet"
+gdown --id 1J-PDWDAkYCdT8T2Nxn3Q_-iOHH_t-9YP -O "$talknetDir\pretrain_TalkSet.model"
+Invoke-WebRequest `
+  -Uri "https://storage.googleapis.com/mango-public-models/sfd_face.pth" `
+  -OutFile "$talknetDir\model\faceDetector\s3fd\sfd_face.pth"
+```
+
+Also accept the required WhisperX/Pyannote checkpoint terms and set `HF_TOKEN`
+in `.env`. The first run downloads the WhisperX, alignment, OCR, and embedding
+models into local caches.
+
 If PowerShell blocks environment activation, either allow it for the current
 terminal only or invoke the environment's Python directly:
 
@@ -109,15 +250,18 @@ Verify GPU availability before ingestion:
 python -c "import torch; print('PyTorch:', torch.__version__); print('PyTorch CUDA:', torch.version.cuda); print('CUDA available:', torch.cuda.is_available()); print('GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU fallback')"
 ```
 
-Ingestion selects CUDA for transcription, diarization, and embeddings when
-PyTorch reports a usable CUDA device. If a CUDA runtime error occurs, those
-stages retry on CPU. FFmpeg video/audio decoding still uses the CPU.
+`ZOHOMEETINGIQ_DEVICE=auto` prefers a usable CUDA device and retries supported
+CUDA failures on CPU for WhisperX, embeddings, TalkNet, and PaddleOCR. Use
+`ZOHOMEETINGIQ_DEVICE=cpu` in `.env` to force CPU on low-memory or unsupported
+GPUs. Use `cuda` to require CUDA and receive an explicit error if it is
+unavailable. CPU processing can take much longer. FFmpeg video/audio decoding
+still uses the CPU.
 
 Install the frontend dependencies:
 
 ```powershell
 cd D:\BlockTxm_MultiMeeting\frontend
-npm ci
+npm.cmd ci
 cd D:\BlockTxm_MultiMeeting
 ```
 
@@ -157,17 +301,12 @@ speaker-diarization model required by the configured WhisperX installation.
 The normal runtime flow is:
 
 ```text
-Zoho/Brain API
-  -> fetch_meetings.py
-  -> scripts/download_zoho_recording.py
-  -> FFmpeg audio extraction
-  -> WhisperX transcription/alignment
-  -> Pyannote diarization
-  -> searchable passages
-  -> SentenceTransformer embeddings
-  -> FastAPI backend
-  -> React/Vite frontend
-  -> Ollama Qwen 2.5:3B
+Zoho/Brain API -> download MP4 -> FFmpeg audio extraction
+  -> WhisperX/Pyannote timestamped diarization JSON
+  -> webcamONOFF TalkNet/OCR evidence using those timestamps
+  -> clean named transcript -> searchable passages -> embeddings
+  -> FastAPI top-k semantic/keyword retrieval -> Ollama answer
+  -> React/Vite frontend with meeting and timestamp citations
 ```
 
 ### 1. Configure Python
@@ -182,8 +321,9 @@ python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt
 ```
 
-Install Node.js 20.19+ or 22.12+, FFmpeg, Tesseract 5, and Ollama separately.
-The project does not install Tesseract or Ollama from `requirements.txt`.
+Install Node.js 20.19+ or 22.12+, FFmpeg, and Ollama separately. Tesseract is
+only needed for the optional separate identity workflow; the active hybrid
+pipeline uses PaddleOCR from its dedicated environment.
 
 ### 2. Configure API credentials
 
@@ -214,91 +354,58 @@ cd D:\BlockTxm_MultiMeeting
 python main.py
 ```
 
-`main.py` calls `process_pending_recordings()` in `auto_main.py`.
-`PROCESS_LIMIT` is a positive integer or `"all"`:
+`main.py` runs the complete active pipeline in
+`zoho_hybrid_pipeline/pipeline.py`. It processes one pending meeting by default.
+Use `--limit`, `--limit all`, or `--recording-id` to choose recordings:
 
-```python
-PROCESS_LIMIT: int | str = 8
+```powershell
+python main.py --limit 3
+python main.py --recording-id "REPLACE_WITH_RECORDING_ID"
 ```
+
+For continuous ingestion, run `python main.py --watch`. It processes all
+currently pending recordings immediately, waits two hours after the batch ends,
+then checks Zoho again. Keep this process running; press Ctrl+C to stop it.
+Failed cycles are logged and retried at the next poll. The worker processes
+recordings returned by the configured inventory endpoint; if that endpoint
+returns paginated results, pagination must be added before claiming complete
+inventory coverage.
 
 For each selected recording:
 
-1. `fetch_meetings.py` obtains an Auth0 token and loads the API inventory.
-2. `scripts/download_zoho_recording.py` downloads the original MP4.
+1. `fetch_meetings.py` obtains an Auth0 token and loads the Zoho inventory.
+2. The hybrid pipeline downloads and validates the original MP4.
 3. FFmpeg extracts mono 16 kHz WAV audio.
-4. `whisperx_full_diarization/run_pipeline.py` runs WhisperX/base and Pyannote.
-5. `auto_main.py` writes `transcripts/diarized_transcript.json`.
-6. `auto_main.py` groups transcript turns into
-   `transcripts/searchable_passages.json`.
-7. `SentenceTransformer(all-MiniLM-L6-v2)` converts each passage into a
-   normalized 384-dimensional vector.
-8. `auto_main.py` writes `embeddings/embeddings.npy` and
-   `embeddings/embedding_metadata.json`.
-9. The optional identity stage may add speaker sidecars without changing the
-   canonical transcript.
-10. Temporary audio/intermediate files are cleaned after successful processing.
+4. `whisperx_full_diarization/run_pipeline.py` creates a timestamped
+   transcription and Pyannote diarization JSON.
+5. `Zoho_ASD_Test/webcamONOFF/run_pipeline.py` consumes that JSON and matches
+   diarization turns with TalkNet, OCR, and webcam-off evidence.
+6. The pipeline validates the timestamp/speaker alignment and writes the clean
+   named transcript and searchable passages.
+7. SentenceTransformer creates normalized vectors for those passages.
+8. The FastAPI backend retrieves the top passages using semantic and keyword
+   search, then asks Ollama to generate an answer from the cited evidence.
+9. Temporary audio and intermediate files are cleaned after successful
+   processing; source video and final artifacts remain in the data directory.
 
-The embedding stage is not Ollama. Ollama is started only for answer generation
-after retrieval.
+Embeddings are generated during ingestion; Ollama is used later for answer
+generation, not for transcription, diarization, or embedding.
 
 The processed chat data is stored under:
 
 ```text
-data\recordings\<recording_id>\
-    transcripts\diarized_transcript.json
+data\zoho_hybrid_pipeline\recordings\<recording_id>\
+    original.mp4
+    transcripts\diarization_named.json
     transcripts\searchable_passages.json
     embeddings\embeddings.npy
     embeddings\embedding_metadata.json
-    speaker_identification\speaker_map.json
-    speaker_identification\identity_evidence.json
-    speaker_identification\identified_transcript.json
+    manifest.json
 ```
 
-Speaker identification is an optional local stage. It uses YuNet only to locate
-faces, short-gap spatial tracking, optical flow around the mouth region, and
-Tesseract OCR for displayed tile labels. It does not use face recognition.
-OCR and optical-flow matches alone remain `UNVERIFIED`; only a first-party
-speaker mapping or human confirmation can be `VERIFIED` until a validated
-ground-truth evaluation exists. Missing video, models, OCR, synchronization, or
-active-speaker evidence results in `UNKNOWN` rather than a guessed name.
-
-The canonical `transcripts\diarized_transcript.json` is never overwritten.
-Identity outputs are sidecars under `speaker_identification\`. The source MP4
-is retained after successful ingestion; temporary WAV/chunk files are removed.
-
-Install the optional Python dependencies through `requirements.txt`. Install
-Tesseract 5 separately and include English trained data. The Python wrapper
-does not install the OCR engine. Set the executable path if it is not on
-`PATH`:
-
-```powershell
-$env:ZOHOMEETINGIQ_TESSERACT_CMD = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
-```
-
-Download and verify the small MIT-licensed YuNet detector model:
-
-```powershell
-python -m speaker_identification.download_yunet
-```
-
-The command downloads a 232,589-byte model from OpenCV Zoo and verifies its
-SHA-256 before storing it in
-`$HOME\.cache\zohomeetingiq\speaker_identity\`. To process an existing recording
-locally without making Zoho API calls:
-
-```powershell
-python -m speaker_identification --recording-id '<recording_id>'
-```
-
-This command requires both `original.mp4` and
-`transcripts\diarized_transcript.json` in that recording's folder. Current
-local videos do not have matching non-empty diarized transcripts, so do not
-expect them to yield speaker names.
-
-See the [speaker identity setup guide](docs/SPEAKER_IDENTITY_SETUP.md),
-[hardware/GPU report](docs/HARDWARE_AND_GPU_REPORT.md), and
-[identity validation report](tests/speaker_identity_validation_report.md) for
-setup, measured environment, and current validation limitations.
+The source video is retained for later review. The canonical WhisperX
+diarization is kept separately from the clean named transcript so the two
+evidence sources can be inspected independently.
 
 ## Configure and start Ollama
 
@@ -316,7 +423,14 @@ action-item extraction. The backend calls its local API at
 
 ## Run the application
 
-Process at least one meeting before starting chat. Then use two terminals.
+You can process Zoho meetings with the ingestion commands above, or upload an
+MP4 from the **Videos** section in the frontend. The backend runs the existing
+hybrid diarization, clean transcript, and embedding pipeline for uploads and
+reports stage progress. Process at least one meeting before asking questions.
+Then use two terminals for the application, plus a third terminal if you want
+automatic Zoho ingestion.
+The displayed percentage represents completed processing milestones, not a
+time-based estimate, so it may remain steady during long diarization stages.
 
 **Terminal 1 — FastAPI backend**
 
@@ -326,30 +440,56 @@ cd D:\BlockTxm_MultiMeeting
 python -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-Wait for `Application startup complete.` The backend attempts to load a
-chat-ready recording at startup.
+Wait for `Application startup complete.` The backend discovers chat-ready
+recordings from both `data/recordings/` and
+`data/zoho_hybrid_pipeline/recordings/`.
 
 The backend call sequence is:
 
 1. `app.py` creates the FastAPI application.
-2. `app.py` discovers processed recordings under `data/recordings`.
-3. It loads the selected transcript, passages, embeddings, and identity map.
-4. `/api/chat` creates a hybrid retrieval context from semantic embeddings,
-   BM25 keyword matching, and chronological transcript turns.
-5. `app.py` validates turn citations and calls the local Ollama chat API.
-6. Only `VERIFIED` identity mappings are replaced with participant names.
-7. `UNVERIFIED` and `UNKNOWN` speakers remain `SPEAKER_XX`.
+2. `app.py` discovers processed recordings from both supported data roots.
+3. It loads a selected meeting for focused chat, or searches each ready
+   meeting's vectors and keyword index for global chat.
+4. `/api/chat` sends the top retrieved transcript evidence to the local Ollama
+   chat API and validates citations against those turns.
+5. Global citations include meeting title, timestamp, and speaker label so
+   users can identify and open the relevant meeting.
+6. Verified participant names are used when supported; otherwise responses use
+   the hybrid transcript's speaker label or a neutral label such as `Speaker 2`.
 
 **Terminal 2 — React frontend**
 
 ```powershell
 cd D:\BlockTxm_MultiMeeting\frontend
-npm run dev -- --host 127.0.0.1
+npm.cmd run dev -- --host 127.0.0.1
 ```
 
-Open the local URL printed by Vite, normally 
-`http://127.0.0.1:5173`. Select a meeting marked **Ready to chat** and ask a
-question.
+Open the local URL printed by Vite, normally
+`http://127.0.0.1:5173`. Use **All meetings** to search globally, upload an MP4
+from **Videos**, or select a ready video for meeting-specific chat. Global
+answers show matching meetings and transcript moments; choose **Open this
+meeting** to switch to focused follow-up without discarding the global answer.
+Conversation threads and per-browser meeting-title overrides are saved in that
+browser's local storage. Deleting a conversation removes only that local chat;
+it does not delete or rewrite a meeting, transcript, or embedding. Local browser
+storage is separated by browser profile, not by authenticated application user;
+shared multi-user accounts require authentication and a server-side store.
+
+**Terminal 3 — continuous Zoho ingestion (optional)**
+
+```powershell
+cd D:\BlockTxm_MultiMeeting
+.\.venv\Scripts\Activate.ps1
+python main.py --watch
+```
+
+The first poll starts immediately. The worker drains the available backlog
+before sleeping; each later inventory check begins two hours after the previous
+processing cycle finishes. Chat can use a recording once its transcript and
+embedding files are complete. The frontend refreshes the meeting list
+periodically, so ready recordings appear without restarting the app. Run only
+one worker instance. Keep the worker and backend on the same machine and data
+directory unless you configure shared persistent storage.
 
 The frontend call sequence is:
 
@@ -358,8 +498,8 @@ The frontend call sequence is:
 3. Selecting a meeting calls `POST /api/select-recording`.
 4. A chat or extraction request calls `POST /api/chat`.
 5. The backend response is rendered by the React structured-result components.
-6. Source cards display verified names only; unresolved speakers display their
-   diarization IDs.
+6. Global results link to the meeting and timestamp; speaker IDs remain
+   internal while the UI presents supported names or readable speaker labels.
 
 ## Verify the backend
 
@@ -401,7 +541,7 @@ Build the frontend:
 
 ```powershell
 cd D:\BlockTxm_MultiMeeting\frontend
-npm run build
+npm.cmd run build
 ```
 
 Unit tests mock Ollama; they do not require live model responses. A live answer
@@ -412,11 +552,18 @@ against the transcript.
 
 | File or folder | Purpose |
 |---|---|
-| `main.py` | One-shot ingestion entry point. Controls API recordings processed with `PROCESS_LIMIT`. |
+| `main.py` | CLI entry point to the complete Zoho-to-chat ingestion pipeline. |
 | `fetch_meetings.py` | Auth0 authentication and Zoho/Brain API recording inventory operations. |
-| `scripts/download_zoho_recording.py` | Authenticated MP4 download and local recording setup. |
-| `auto_main.py` | Main orchestration for download, FFmpeg, transcription, diarization, passages, embeddings, identity sidecars, and cleanup. |
+| `zoho_hybrid_pipeline/pipeline.py` | Main Zoho download, audio, diarization, webcamONOFF, transcript, embedding, manifest, and log orchestration. |
+| `zoho_hybrid_pipeline/urllib_downloader.py` | Resumable authenticated recording download transport. |
+| `auto_main.py` | Shared searchable-passage embedding helper and retained legacy utilities. |
+| `local_recording.py` | MP4 upload validation, processing job tracking, and selected-Zoho pipeline routing. |
 | `whisperx_full_diarization/run_pipeline.py` | WhisperX alignment/transcription and Pyannote speaker diarization. |
+| `Zoho_ASD_Test/webcamONOFF/` | Active hybrid runner: timed audio diarization input, TalkNet/OCR, webcam-off fallback, and evidence merge. |
+| `Zoho_ASD_Test/TalkNetUse/` | Active adapters called by the hybrid runner; omit unused experiments when preparing a source-only release. |
+| `Zoho_ASD_Test/model/fast-asd/talknet/` | TalkNet/S3FD inference source and license; model checkpoint files are downloaded separately. |
+| `Zoho_ASD_Test/webcamoff/` | Active webcam-off participant-state/OCR fallback. |
+| `requirements-hybrid.txt` | Dependencies for the TalkNet/PaddleOCR environment. |
 | `speaker_identification/pipeline.py` | Optional MP4 identity post-processing and evidence aggregation. |
 | `speaker_identification/video_sync.py` | FFprobe/PyAV timing, stream-offset calculation, and lazy frame decoding. |
 | `speaker_identification/participant_detector.py` | YuNet face/localization model. It does not recognize identities. |
@@ -431,15 +578,16 @@ against the transcript.
 | `speaker_identification/manual_identity_store.py` | Validates human-reviewed speaker name mappings. |
 | `speaker_identification/device_manager.py` | CUDA/CPU component device reporting and fallback policy. |
 | `app.py` | FastAPI routes, recording discovery, retrieval, Ollama generation, citations, and identity display gating. |
-| `similarity_search.py` | Standalone local embedding retrieval/QA utility. |
+| `speaker_identification/` | Identity-review code imported by the backend; separate from the primary hybrid name-evidence stage. |
+| `project_config.py` | Environment configuration, data paths, and FFmpeg discovery. |
+| `tests/`, `zoho_hybrid_pipeline/tests/` | Backend, API, and pipeline regression coverage. |
 | `frontend/src/main.jsx` | React application entry point. |
 | `frontend/src/App.jsx` | Meeting selection, chat, summaries, decisions, action items, and evidence UI. |
 | `frontend/src/App.css` | Meeting, chat, source-card, and responsive interface styles. |
 | `frontend/src/speakerLabel.test.js` | Tests real-name display only for verified identities. |
-| `videoExtraction/videoextraction.py` | Standalone local MP4 speaker-timeline and visual-evidence extractor. |
-| `speaker_identity_design.md` | Detailed identity architecture, policies, limitations, and implemented results. |
 | `PROJECT_GUIDE.md` | End-to-end architecture and generated-artifact reference. |
-| `requirements.txt` | Pinned Python runtime and model-processing dependencies. |
+| `requirements.txt` | Backend and WhisperX/Pyannote dependencies. |
+| `frontend/package.json` / `frontend/package-lock.json` | Frontend commands and reproducible npm dependency versions. |
 | `README.md` | Installation and complete start/run reference. |
 
 ## Data, credentials, and sharing

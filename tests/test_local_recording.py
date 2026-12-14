@@ -1,6 +1,5 @@
 import io
 import json
-import sys
 import tempfile
 import types
 import unittest
@@ -157,36 +156,67 @@ class LocalRecordingTests(unittest.TestCase):
             self.assertFalse(background_tasks.tasks[0].args[2])
             self.assertTrue(video_path.is_file())
 
-    def test_local_video_uses_existing_processing_pipeline_and_keeps_source_copy(self):
+    def test_local_video_uses_the_hybrid_pipeline_without_zoho_download(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            source = root / "team-update.mp4"
+            source = Path(temp_dir) / "team-update.mp4"
             source.write_bytes(b"validated local MP4")
-            output_root = root / "recordings"
-            output_root.mkdir()
+            from zoho_hybrid_pipeline import pipeline
 
-            def processing_dir(recording_id):
-                return output_root / recording_id
-
-            fake_auto_main = types.SimpleNamespace(
-                RECORDINGS_ROOT=output_root,
-                make_processing_dir=processing_dir,
-                process_recording=lambda recording, token, base_root: {
-                    "recording_id": recording["id"],
-                    "title": recording["topic"],
+            with patch.object(
+                local_recording,
+                "validate_video_file",
+            ), patch.object(
+                pipeline,
+                "process_recording",
+                return_value={
+                    "recording_id": "local_test",
+                    "title": "team-update",
                     "status": "processed",
                 },
-            )
-            with (
-                patch.dict(sys.modules, {"auto_main": fake_auto_main}),
-                patch.object(local_recording, "validate_video_file"),
-            ):
+            ) as process:
                 result = local_recording._process_local_video(source)
 
-            stored = output_root / result["recording_id"] / "original.mp4"
-            self.assertEqual(stored.read_bytes(), source.read_bytes())
+            self.assertEqual(process.call_args.kwargs["source_video"], source)
+            self.assertEqual(process.call_args.kwargs["token"], "")
+            self.assertTrue(process.call_args.args[0]["id"].startswith("local_"))
             self.assertEqual(result["source"], "local")
             self.assertEqual(result["processing_status"], "processed")
+
+    def test_processing_job_reports_stage_progress(self):
+        job_id = local_recording.create_processing_job(source="upload")
+
+        def process_video(_path, progress_callback):
+            progress_callback({
+                "stage": "diarization",
+                "status": "running",
+                "progress_percent": 45,
+            })
+            progress_callback({
+                "stage": "clean_transcript",
+                "status": "completed",
+                "progress_percent": 84,
+            })
+            return {
+                "recording_id": "local_test",
+                "title": "Local test",
+                "processing_status": "processed",
+                "source": "local",
+            }
+
+        with patch.object(local_recording, "_process_local_video", side_effect=process_video):
+            local_recording.run_processing_job(
+                job_id,
+                Path("upload.mp4"),
+                False,
+                None,
+                None,
+            )
+
+        job = local_recording.get_processing_job(job_id)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["progress_percent"], 100)
+        self.assertEqual(job["current_stage"], "complete")
+        self.assertEqual(job["stages"]["diarization"], "completed")
 
     def test_processing_job_records_selected_zoho_fallback_result(self):
         job_id = local_recording.create_processing_job(
@@ -194,16 +224,24 @@ class LocalRecordingTests(unittest.TestCase):
             fallback_used=True,
             fallback_reason="Invalid local MP4",
         )
+        def process_zoho(_recording_id, progress_callback):
+            progress_callback({
+                "stage": "diarization",
+                "status": "completed",
+                "progress_percent": 76,
+            })
+            return {
+                "recording_id": "zoho-recording-123",
+                "title": "Selected meeting",
+                "processing_status": "processed",
+                "source": "zoho",
+            }
+
         with patch.object(
             local_recording,
             "_process_selected_zoho_recording",
-            return_value={
-                "recording_id": "zoho-recording-123",
-                "title": "Selected meeting",
-                "processing_status": "skipped",
-                "source": "zoho",
-            },
-        ) as process_zoho:
+            side_effect=process_zoho,
+        ) as process_zoho_mock:
             local_recording.run_processing_job(
                 job_id,
                 None,
@@ -212,11 +250,52 @@ class LocalRecordingTests(unittest.TestCase):
                 "Invalid local MP4",
             )
 
-        process_zoho.assert_called_once_with("zoho-recording-123")
+        process_zoho_mock.assert_called_once()
+        self.assertEqual(
+            process_zoho_mock.call_args.args[0],
+            "zoho-recording-123",
+        )
+        self.assertTrue(callable(process_zoho_mock.call_args.kwargs["progress_callback"]))
         job = local_recording.get_processing_job(job_id)
         self.assertEqual(job["status"], "completed")
         self.assertTrue(job["result"]["fallback_used"])
         self.assertEqual(job["result"]["fallback_reason"], "Invalid local MP4")
+        self.assertEqual(job["progress_percent"], 100)
+
+    def test_selected_zoho_recording_uses_complete_hybrid_pipeline(self):
+        from zoho_hybrid_pipeline import pipeline
+
+        selected = {"id": "zoho-recording-123", "topic": "Selected meeting"}
+        progress_callback = lambda event: None
+        with (
+            patch.object(pipeline, "get_access_token", return_value="token"),
+            patch.object(
+                pipeline,
+                "get_recordings",
+                return_value=({}, [selected]),
+            ),
+            patch.object(
+                pipeline,
+                "process_recording",
+                return_value={
+                    "recording_id": "zoho-recording-123",
+                    "title": "Selected meeting",
+                    "status": "processed",
+                },
+            ) as process,
+        ):
+            result = local_recording._process_selected_zoho_recording(
+                "zoho-recording-123",
+                progress_callback,
+            )
+
+        process.assert_called_once_with(
+            selected,
+            token="token",
+            progress_callback=progress_callback,
+        )
+        self.assertEqual(result["processing_status"], "processed")
+        self.assertEqual(result["source"], "zoho")
 
 
 if __name__ == "__main__":

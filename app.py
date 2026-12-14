@@ -1,4 +1,5 @@
-﻿
+
+import hashlib
 import json
 import os
 import urllib.error
@@ -10,6 +11,7 @@ from typing import Literal
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from speaker_identification.identity_resolver import (
@@ -70,10 +72,14 @@ SEMANTIC_CANDIDATE_COUNT = 12
 BM25_CANDIDATE_COUNT = 12
 RRF_K = 60
 FINAL_PASSAGE_COUNT = 6
+GLOBAL_SEARCH_CANDIDATE_COUNT = 12
 CONTEXT_NEIGHBOR_TURNS = 1
 CONTEXT_MAX_TURNS = 20
 CONTEXT_MAX_CHARS = 12000
-SUMMARY_AGGREGATION_MAX_CHARS = 9000
+SUMMARY_CHUNK_MAX_CHARS = 6000
+SUMMARY_AGGREGATION_MAX_CHARS = 5000
+GLOBAL_SUMMARY_CACHE_SIZE = 8
+GLOBAL_SUMMARY_RESULT_MAX_CHARS = 5000
 ENABLE_CROSS_ENCODER_RERANKING = False
 CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
@@ -84,9 +90,12 @@ embedding_model = None
 diarized_conversation = []
 diarized_speaker_ids = []
 speaker_identity_map = {}
+speaker_display_names = {}
 bm25_index = None
 bm25_recording_id = None
 _cross_encoder = None
+_global_embedding_models = {}
+_global_summary_cache = {}
 
 selected_recording_id = None
 selected_recording_name = ""
@@ -156,6 +165,17 @@ def load_verified_speaker_map(recording_path, allowed_speaker_ids):
 
 def _speaker_identity(speaker_id, turn_id=None):
     meeting_id = selected_recording_id
+    pipeline_name = speaker_display_names.get(str(speaker_id))
+    if pipeline_name:
+        return {
+            "meeting_id": meeting_id,
+            "participant_id": None,
+            "participant_name": None,
+            "display_name": pipeline_name,
+            "identity_status": "UNVERIFIED",
+            "verification_status": "UNVERIFIED",
+            "identity_source": "hybrid_video_pipeline",
+        }
     if meeting_id:
         resolved = resolve_speaker_identity(
             RECORDINGS_DIR,
@@ -222,27 +242,150 @@ def _speaker_display_name(speaker_id, turn_id=None):
     identity = _speaker_identity(speaker_id, turn_id)
     if identity["identity_status"] == "VERIFIED":
         return identity["participant_name"]
-    return speaker_id
+    if identity.get("display_name") and identity["display_name"] != speaker_id:
+        return identity["display_name"]
+    match = re.fullmatch(r"(PIPELINE_)?SPEAKER_(\d+)", speaker_id)
+    if match:
+        speaker_number = int(match.group(2))
+        if match.group(1):
+            return f"Speaker {speaker_number}" if speaker_number else "Speaker"
+        return f"Speaker {speaker_number + 1}"
+    if speaker_id.startswith(("SPEAKER_", "PIPELINE_SPEAKER_")):
+        return "Speaker"
+    return "Speaker" if speaker_id == "UNKNOWN" else speaker_id
+
+
+def _is_fallback_speaker_label(value):
+    normalized = " ".join(str(value or "").split()).strip()
+    return (
+        normalized.casefold() in {
+            "a",
+            "of",
+            "speaker",
+            "unknown",
+            "unidentified speaker",
+            "participant speaking",
+        }
+        or re.fullmatch(r"speaker\s+\d+", normalized, flags=re.IGNORECASE) is not None
+        or re.fullmatch(
+            r"(?:PIPELINE_)?SPEAKER_[A-Za-z0-9_-]+",
+            normalized,
+            flags=re.IGNORECASE,
+        ) is not None
+    )
+
+
+def _source_speaker_name(speaker_id, turn_id=None, supplied_name=None, identity=None):
+    if identity is None:
+        identity = _speaker_identity(speaker_id, turn_id)
+    if identity.get("identity_status") == "VERIFIED":
+        name = str(identity.get("participant_name") or "").strip()
+        if name and not _is_fallback_speaker_label(name):
+            return name
+
+    if isinstance(supplied_name, list):
+        names = [
+            str(name).strip()
+            for name in supplied_name
+            if str(name).strip() and not _is_fallback_speaker_label(name)
+        ]
+        if names:
+            return ", ".join(dict.fromkeys(names))
+    else:
+        name = str(supplied_name or "").strip()
+        if name and not _is_fallback_speaker_label(name):
+            return name
+
+    return "Participant speaking"
 
 
 def _sanitize_internal_speaker_ids(text, turn_id=None):
     def replace(match):
         speaker_id = match.group(0)
-        if speaker_id not in diarized_speaker_ids:
-            return speaker_id
         return _speaker_display_name(speaker_id, turn_id)
 
-    return re.sub(r"\bSPEAKER_[A-Za-z0-9_-]+\b", replace, str(text))
+    return re.sub(
+        r"\b(?:PIPELINE_)?SPEAKER_[A-Za-z0-9_-]+\b",
+        replace,
+        str(text),
+    )
+
+
+def _sanitize_internal_turn_ids(text):
+    text = re.sub(r"\[\[?TURN_[A-Za-z0-9_-]+\]\]?", "", str(text))
+    text = re.sub(r"\bTURN_[A-Za-z0-9_-]+\b", "", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"([.!?])(?:\s*[.!?])+", r"\1", text)
+    text = re.sub(r"\(\s*\)|\[\s*\]", "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def _sanitize_model_text(text, turn_id=None):
+    return _sanitize_fallback_speaker_labels(
+        _sanitize_internal_turn_ids(
+            _sanitize_internal_speaker_ids(text, turn_id)
+        )
+    )
+
+
+def _sanitize_fallback_speaker_labels(text):
+    replacements = {}
+
+    def replace(match):
+        label = match.group(0).casefold()
+        if label not in replacements:
+            if not replacements:
+                replacements[label] = "a participant"
+            elif len(replacements) == 1:
+                replacements[label] = "another participant"
+            else:
+                replacements[label] = "a different participant"
+        return replacements[label]
+
+    sanitized = re.sub(
+        r"\b(?:speaker(?:\s+\d+)?|unidentified speaker)\b",
+        replace,
+        str(text),
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"^([a-z])", lambda match: match.group(1).upper(), sanitized)
+
+
+def _sanitize_global_speaker_ids(text, turns):
+    labels = {}
+    ambiguous_ids = set()
+    for turn in turns:
+        speaker_id = str(turn.get("speaker_id") or "").strip()
+        speaker_name = str(turn.get("speaker_name") or "").strip()
+        if not speaker_id or not speaker_name:
+            continue
+        if speaker_id in labels and labels[speaker_id] != speaker_name:
+            ambiguous_ids.add(speaker_id)
+        else:
+            labels[speaker_id] = speaker_name
+
+    def replace(match):
+        speaker_id = match.group(0)
+        if speaker_id in labels and speaker_id not in ambiguous_ids:
+            return labels[speaker_id]
+        speaker_number = re.fullmatch(r"SPEAKER_(\d+)", speaker_id)
+        if speaker_number:
+            return f"Speaker {int(speaker_number.group(1)) + 1}"
+        return "Speaker"
+
+    return re.sub(
+        r"\b(?:PIPELINE_)?SPEAKER_[A-Za-z0-9_-]+\b",
+        replace,
+        str(text),
+    )
 
 
 def _speaker_context_label(speaker_id, turn_id=None):
     identity = _speaker_identity(speaker_id, turn_id)
     if identity["identity_status"] == "VERIFIED":
-        return (
-            f"VERIFIED participant: {identity['participant_name']} "
-            f"(speaker ID: {speaker_id})"
-        )
-    return str(speaker_id or "").strip() or "UNKNOWN"
+        return f"VERIFIED participant: {identity['participant_name']}"
+    return _speaker_display_name(speaker_id, turn_id)
 
 
 # ============================================================
@@ -512,7 +655,228 @@ def discover_recordings():
             "reason": item.get("reason"),
         })
 
+    hybrid_results = _discover_hybrid_recordings()
+    hybrid_ids = {item["id"] for item in hybrid_results}
+    results = [item for item in results if item["id"] not in hybrid_ids]
+    results.extend(hybrid_results)
     return results
+
+
+def _discover_hybrid_recordings():
+    hybrid_root = DATA_DIR / "zoho_hybrid_pipeline" / "recordings"
+    if not hybrid_root.is_dir():
+        return []
+
+    results = []
+    for directory in sorted(hybrid_root.iterdir(), key=lambda item: item.name.lower()):
+        if not directory.is_dir():
+            continue
+        manifest_path = directory / "manifest.json"
+        manifest = {}
+        if manifest_path.is_file():
+            try:
+                with manifest_path.open("r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"[WARNING] Could not read hybrid manifest {manifest_path}: {exc}")
+
+        recording_id = directory.name
+        transcript_path = directory / "transcripts" / "diarization_named.json"
+        passages_path = directory / "transcripts" / "searchable_passages.json"
+        metadata_path = directory / "embeddings" / "embedding_metadata.json"
+        embeddings_path = directory / "embeddings" / "embeddings.npy"
+        hybrid_stage = (manifest.get("stages") or {}).get("hybrid") or {}
+        hybrid_output_dir = (
+            manifest.get("hybrid_output_dir")
+            or hybrid_stage.get("output_dir")
+        )
+        hybrid_diarization_path = (
+            Path(hybrid_output_dir) / "diarization.json"
+            if hybrid_output_dir
+            else None
+        )
+        ready = False
+        passage_count = 0
+        if all(path.is_file() for path in (
+            transcript_path,
+            passages_path,
+            metadata_path,
+            embeddings_path,
+        )):
+            try:
+                with passages_path.open("r", encoding="utf-8") as handle:
+                    passage_data = json.load(handle)
+                with metadata_path.open("r", encoding="utf-8") as handle:
+                    metadata = json.load(handle)
+                vectors = np.load(embeddings_path, mmap_mode="r")
+                indexed_passages = passage_data.get("passages") or []
+                passage_count = len(indexed_passages)
+                ready = bool(
+                    isinstance(passage_data, dict)
+                    and indexed_passages
+                    and vectors.ndim == 2
+                    and len(indexed_passages) == vectors.shape[0]
+                    and metadata.get("total_embeddings") == vectors.shape[0]
+                    and metadata.get("dimensions") == vectors.shape[1]
+                )
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                print(f"[WARNING] Invalid hybrid recording {recording_id}: {exc}")
+
+        status = "completed" if ready else str(manifest.get("status") or "not_processed")
+        status_labels = {
+            "completed": "Ready to chat",
+            "processed": "Ready to chat",
+            "processing": "Processing",
+            "failed": "Processing failed",
+            "skipped_no_audio": "No usable audio",
+            "skipped_no_speech": "No speech detected",
+            "skipped_no_speakers": "No speakers detected",
+            "diarization_ready": "Diarization complete; indexing required",
+        }
+        results.append({
+            "id": recording_id,
+            "title": str(manifest.get("title") or f"Meeting {recording_id[-6:]}"),
+            "path": str(directory),
+            "transcript_path": str(transcript_path),
+            "passages_path": str(passages_path),
+            "metadata_path": str(metadata_path),
+            "hybrid_diarization_path": (
+                str(hybrid_diarization_path) if hybrid_diarization_path else None
+            ),
+            "status": status,
+            "status_label": status_labels.get(status, "Not processed"),
+            "chat_available": ready,
+            "passage_count": passage_count,
+            "reason": manifest.get("error") or manifest.get("skip_reason"),
+            "record_type": "hybrid",
+        })
+    return results
+
+
+def _load_hybrid_diarization_turns(meeting, named_turns):
+    diarization_path = meeting.get("hybrid_diarization_path")
+    if not diarization_path or not Path(diarization_path).is_file():
+        return None
+
+    with Path(diarization_path).open("r", encoding="utf-8") as handle:
+        diarization = json.load(handle)
+    diarization_turns = (
+        diarization.get("turns") if isinstance(diarization, dict) else None
+    )
+    if not isinstance(diarization_turns, list):
+        raise ValueError("Hybrid diarization is missing its turns list.")
+    if len(diarization_turns) != len(named_turns):
+        raise ValueError("Hybrid diarization does not match the clean transcript.")
+
+    for index, (named, diarized) in enumerate(
+        zip(named_turns, diarization_turns),
+        start=1,
+    ):
+        try:
+            timestamps_match = (
+                abs(float(named["start"]) - float(diarized["start"])) <= 0.001
+                and abs(float(named["end"]) - float(diarized["end"])) <= 0.001
+            )
+        except (KeyError, TypeError, ValueError):
+            timestamps_match = False
+        if (
+            not isinstance(named, dict)
+            or not isinstance(diarized, dict)
+            or not timestamps_match
+            or named.get("text") != diarized.get("text")
+            or not str(diarized.get("speaker_id") or "").strip()
+        ):
+            raise ValueError(
+                f"Hybrid diarization turn {index} does not match the clean transcript."
+            )
+    return diarization_turns
+
+
+def _build_hybrid_conversation(named_turns, diarization_turns=None):
+    if not isinstance(named_turns, list):
+        raise ValueError("Named transcript is missing or invalid.")
+    if diarization_turns is not None and (
+        not isinstance(diarization_turns, list)
+        or len(diarization_turns) != len(named_turns)
+    ):
+        raise ValueError("Hybrid diarization does not match the clean transcript.")
+
+    identity_keys = []
+    names_by_key = {}
+    fallback_keys = set()
+    for index, turn in enumerate(named_turns):
+        if not isinstance(turn, dict):
+            raise ValueError("Named transcript contains an invalid turn.")
+        raw_name = turn.get("speaker_name")
+        names = raw_name if isinstance(raw_name, list) else [raw_name]
+        names = [
+            " ".join(str(name).split()).strip()
+            for name in names
+            if (
+                isinstance(name, str)
+                and name.strip()
+                and name.strip().casefold() not in {"none", "null"}
+                and not _is_fallback_speaker_label(name)
+            )
+        ]
+        diarized_turn = diarization_turns[index] if diarization_turns else None
+        if diarized_turn is not None and not isinstance(diarized_turn, dict):
+            raise ValueError("Hybrid diarization contains an invalid turn.")
+        diarized_speaker_id = str(
+            (diarized_turn or {}).get("speaker_id") or ""
+        ).strip()
+        if diarized_speaker_id.casefold() not in {
+            "",
+            "unknown",
+            "speaker_unknown",
+            "none",
+            "null",
+        }:
+            identity_key = ("diarization", diarized_speaker_id.casefold())
+            fallback_keys.add(identity_key)
+        elif names:
+            identity_key = ("name", json.dumps(names, ensure_ascii=False))
+        else:
+            identity_key = ("unidentified",)
+        identity_keys.append((identity_key, names))
+        if names:
+            names_by_key.setdefault(identity_key, names)
+
+    speaker_ids_by_key = {}
+    display_names = {}
+    next_fallback_label = 1
+    conversation = []
+    for index, (turn, identity) in enumerate(
+        zip(named_turns, identity_keys),
+        start=1,
+    ):
+        identity_key, turn_names = identity
+        speaker_id = speaker_ids_by_key.get(identity_key)
+        if speaker_id is None:
+            speaker_id = f"PIPELINE_SPEAKER_{len(speaker_ids_by_key) + 1:04d}"
+            speaker_ids_by_key[identity_key] = speaker_id
+            names = names_by_key.get(identity_key, turn_names)
+            if len(names) == 1:
+                display_name = names[0]
+            elif names:
+                display_name = f"Possible speakers ({', '.join(names)})"
+            elif identity_key in fallback_keys:
+                display_name = f"Speaker {next_fallback_label}"
+                next_fallback_label += 1
+            else:
+                display_name = "Unidentified speaker"
+            display_names[speaker_id] = display_name
+
+        conversation.append({
+            "turn_id": str(turn.get("turn_id") or f"TURN_{index:04d}"),
+            "speaker_id": speaker_id,
+            "speaker_name": display_names[speaker_id],
+            "start": float(turn["start"]),
+            "end": float(turn["end"]),
+            "text": str(turn.get("text") or "").strip(),
+        })
+
+    return conversation, list(speaker_ids_by_key.values()), display_names
 
 
 # ============================================================
@@ -530,6 +894,7 @@ def load_recording(recording_id=None):
     global diarized_conversation
     global diarized_speaker_ids
     global speaker_identity_map
+    global speaker_display_names
 
     discovered = discover_recordings()
 
@@ -577,34 +942,44 @@ def load_recording(recording_id=None):
         )
 
     transcript_path = Path(selected["transcript_path"])
-    diarized_path = Path(selected["diarized_path"])
     metadata_path = Path(selected["metadata_path"])
-
     embeddings_path = metadata_path.parent / "embeddings.npy"
-
-    with transcript_path.open("r", encoding="utf-8") as handle:
-        transcript_data = json.load(handle)
-
-    with diarized_path.open("r", encoding="utf-8") as handle:
-        diarized_data = json.load(handle)
-
     with metadata_path.open("r", encoding="utf-8") as handle:
         metadata = json.load(handle)
 
-    new_passages = transcript_data["passages"]
-    new_conversation = diarized_data.get("conversation", [])
-    new_speaker_ids = diarized_data.get("speaker_ids", [])
-
-    if not isinstance(new_conversation, list) or not new_conversation:
-        raise ValueError("Diarized conversation is missing or invalid.")
-
-    if not isinstance(new_speaker_ids, list):
-        raise ValueError("Diarized speaker IDs are invalid.")
-
-    new_identity_map = load_verified_speaker_map(
-        selected["path"],
-        new_speaker_ids,
-    )
+    new_display_names = {}
+    if selected.get("record_type") == "hybrid":
+        with transcript_path.open("r", encoding="utf-8") as handle:
+            named_turns = json.load(handle)
+        with Path(selected["passages_path"]).open("r", encoding="utf-8") as handle:
+            transcript_data = json.load(handle)
+        if not isinstance(named_turns, list) or not named_turns:
+            raise ValueError("Named transcript is missing or invalid.")
+        new_passages = transcript_data.get("passages") or []
+        diarization_turns = _load_hybrid_diarization_turns(selected, named_turns)
+        (
+            new_conversation,
+            new_speaker_ids,
+            new_display_names,
+        ) = _build_hybrid_conversation(named_turns, diarization_turns)
+        new_identity_map = {}
+    else:
+        diarized_path = Path(selected["diarized_path"])
+        with transcript_path.open("r", encoding="utf-8") as handle:
+            transcript_data = json.load(handle)
+        with diarized_path.open("r", encoding="utf-8") as handle:
+            diarized_data = json.load(handle)
+        new_passages = transcript_data["passages"]
+        new_conversation = diarized_data.get("conversation", [])
+        new_speaker_ids = diarized_data.get("speaker_ids", [])
+        if not isinstance(new_conversation, list) or not new_conversation:
+            raise ValueError("Diarized conversation is missing or invalid.")
+        if not isinstance(new_speaker_ids, list):
+            raise ValueError("Diarized speaker IDs are invalid.")
+        new_identity_map = load_verified_speaker_map(
+            selected["path"],
+            new_speaker_ids,
+        )
 
     new_embeddings = np.load(embeddings_path)
 
@@ -643,6 +1018,7 @@ def load_recording(recording_id=None):
     diarized_conversation = new_conversation
     diarized_speaker_ids = new_speaker_ids
     speaker_identity_map = new_identity_map
+    speaker_display_names = new_display_names
 
     selected_recording_id = selected["id"]
     selected_recording_name = selected["title"]
@@ -721,6 +1097,8 @@ class ChatRequest(BaseModel):
     )
 
     recording_id: str | None = None
+    scope: Literal["meeting", "global"] = "meeting"
+    meeting_title_overrides: dict[str, str] = Field(default_factory=dict)
 
 
 class ManualIdentityMappingRequest(BaseModel):
@@ -914,6 +1292,57 @@ def classify_query(question):
         "retrieval_strategy": retrieval_strategy,
         "reason": reason,
     }
+
+
+def _contextualize_retrieval_query(question, history):
+    question = str(question or "").strip()
+    normalized = question.casefold()
+    follow_up_pattern = re.compile(
+        r"\b(?:it|this|that|these|those|them|they|there|same|earlier|"
+        r"previous|former|latter|next|more|continue|mentioned)\b|"
+        r"\b(?:what|how) about\b|\b(?:explain|elaborate) further\b"
+    )
+    short_follow_up = normalized.strip(" ?!.") in {
+        "why",
+        "how",
+        "when",
+        "who",
+        "where",
+        "which",
+        "what next",
+    }
+    if not follow_up_pattern.search(normalized) and not short_follow_up:
+        return question
+
+    previous_user_questions = []
+    for message in reversed(history or []):
+        role = (
+            message.get("role")
+            if isinstance(message, dict)
+            else getattr(message, "role", None)
+        )
+        content = (
+            message.get("content")
+            if isinstance(message, dict)
+            else getattr(message, "content", "")
+        )
+        if role != "user":
+            continue
+        content = " ".join(str(content or "").split())
+        if not content or content.casefold() == normalized:
+            continue
+        previous_user_questions.append(content[:400])
+        if len(previous_user_questions) == 2:
+            break
+
+    if not previous_user_questions:
+        return question
+
+    previous_user_questions.reverse()
+    return (
+        f"{question}\nPrevious user topic(s): "
+        + " | ".join(previous_user_questions)
+    )
 
 
 def build_bm25_index():
@@ -1213,6 +1642,534 @@ def retrieve_passages(question, top_k=TOP_K, classification=None):
     return deduplicated[:top_k]
 
 
+def _global_search_indexes(recordings=None):
+    indexes = []
+    recordings_to_search = (
+        discover_recordings() if recordings is None else recordings
+    )
+    for meeting in recordings_to_search:
+        if not meeting.get("chat_available"):
+            continue
+        metadata_path = Path(meeting["metadata_path"])
+        passages_path = Path(
+            meeting.get("passages_path") or meeting["transcript_path"]
+        )
+        embeddings_path = metadata_path.parent / "embeddings.npy"
+        with passages_path.open("r", encoding="utf-8") as handle:
+            passage_data = json.load(handle)
+        with metadata_path.open("r", encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        vectors = np.load(embeddings_path, mmap_mode="r")
+        meeting_passages = passage_data.get("passages") or []
+        if (
+            not meeting_passages
+            or vectors.ndim != 2
+            or len(meeting_passages) != vectors.shape[0]
+            or metadata.get("dimensions") != vectors.shape[1]
+        ):
+            raise ValueError(
+                f"Meeting index is inconsistent for {meeting['title']}."
+            )
+
+        conversation_by_id = {}
+        identity_map = {}
+        if meeting.get("record_type") == "hybrid":
+            with Path(meeting["transcript_path"]).open("r", encoding="utf-8") as handle:
+                named_turns = json.load(handle)
+            diarization_turns = _load_hybrid_diarization_turns(
+                meeting,
+                named_turns,
+            )
+            normalized_turns, _, _ = _build_hybrid_conversation(
+                named_turns,
+                diarization_turns,
+            )
+            for turn in normalized_turns:
+                index = len(conversation_by_id) + 1
+                turn_id = str(turn.get("turn_id") or f"TURN_{index:04d}")
+                conversation_by_id[turn_id] = turn
+        else:
+            with Path(meeting["diarized_path"]).open("r", encoding="utf-8") as handle:
+                diarized_data = json.load(handle)
+            turns = diarized_data.get("conversation") or []
+            conversation_by_id = {
+                str(turn.get("turn_id")): turn
+                for turn in turns
+                if isinstance(turn, dict) and turn.get("turn_id")
+            }
+            identity_map = load_verified_speaker_map(
+                meeting["path"],
+                diarized_data.get("speaker_ids") or [],
+            )
+
+        indexes.append({
+            "meeting": meeting,
+            "passages": meeting_passages,
+            "vectors": vectors,
+            "model_name": metadata.get("model"),
+            "conversation_by_id": conversation_by_id,
+            "identity_map": identity_map,
+        })
+    return indexes
+
+
+def _get_global_embedding_model(model_name):
+    if model_name not in _global_embedding_models:
+        from sentence_transformers import SentenceTransformer
+
+        _global_embedding_models[model_name] = SentenceTransformer(
+            model_name,
+            device="cpu",
+        )
+    return _global_embedding_models[model_name]
+
+
+def retrieve_global_passages(question, top_k=TOP_K, indexes=None):
+    indexes = _global_search_indexes() if indexes is None else indexes
+    if not indexes:
+        raise FileNotFoundError("No processed meetings are available for global chat.")
+
+    ranked = {}
+    try:
+        from rank_bm25 import BM25Okapi
+    except ImportError as exc:
+        raise RuntimeError("The rank-bm25 dependency is required for global search.") from exc
+
+    def add_ranked(index, candidates, source_name):
+        meeting = index["meeting"]
+        for rank, passage_index in enumerate(candidates, start=1):
+            passage = index["passages"][int(passage_index)]
+            passage_id = str(passage.get("passage_id") or passage_index)
+            key = f"{meeting['id']}::{passage_id}"
+            entry = ranked.setdefault(key, {
+                "passage": passage,
+                "score": 0.0,
+                "sources": [],
+                "meeting_id": meeting["id"],
+                "meeting_title": meeting["title"],
+                "meeting_path": meeting["path"],
+                "record_type": meeting.get("record_type", "legacy"),
+                "conversation_by_id": index["conversation_by_id"],
+                "identity_map": index["identity_map"],
+            })
+            entry["score"] += 1.0 / (RRF_K + rank)
+            entry["sources"].append(source_name)
+
+    query_by_model = {}
+    for index in indexes:
+        model_name = index["model_name"]
+        if not model_name:
+            raise ValueError(
+                f"Embedding model metadata is missing for {index['meeting']['title']}."
+            )
+        if model_name not in query_by_model:
+            model = _get_global_embedding_model(model_name)
+            query_by_model[model_name] = model.encode(
+                question,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
+
+        query_vector = query_by_model[model_name]
+        vectors = index["vectors"]
+        if vectors.shape[1] != len(query_vector):
+            raise ValueError(
+                f"Embedding dimension mismatch for {index['meeting']['title']}."
+            )
+        semantic_scores = np.dot(vectors, query_vector)
+        semantic_indices = np.argsort(semantic_scores)[::-1][
+            :GLOBAL_SEARCH_CANDIDATE_COUNT
+        ]
+        add_ranked(index, semantic_indices, "semantic")
+
+        tokenized_passages = [
+            [
+                token.lower()
+                for token in re.findall(
+                    r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*",
+                    str(passage.get("text") or ""),
+                )
+                if token.lower() not in STOPWORDS and len(token) > 1
+            ]
+            for passage in index["passages"]
+        ]
+        bm25 = BM25Okapi(tokenized_passages)
+        query_tokens = [
+            token.lower()
+            for token in re.findall(
+                r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*",
+                question,
+            )
+            if token.lower() not in STOPWORDS and len(token) > 1
+        ]
+        if query_tokens:
+            keyword_scores = bm25.get_scores(query_tokens)
+            keyword_indices = np.argsort(keyword_scores)[::-1][
+                :GLOBAL_SEARCH_CANDIDATE_COUNT
+            ]
+            if any(keyword_scores[int(item)] > 0 for item in keyword_indices):
+                add_ranked(index, keyword_indices, "keyword")
+
+    results = sorted(
+        ranked.values(),
+        key=lambda item: item["score"],
+        reverse=True,
+    )
+    return results[:top_k]
+
+
+def _meeting_display_title(meeting_id, original_title, overrides):
+    override = overrides.get(str(meeting_id))
+    if isinstance(override, str):
+        display_title = " ".join(override.split())[:120]
+        if display_title:
+            return display_title
+    return original_title
+
+
+def build_global_context(
+    results,
+    max_chars=CONTEXT_MAX_CHARS,
+    meeting_title_overrides=None,
+):
+    meeting_title_overrides = meeting_title_overrides or {}
+    context_lines = []
+    context_turns = []
+    sources = []
+    seen_turns = set()
+    next_turn_number = 1
+
+    for result in results:
+        passage = result["passage"]
+        meeting_title = _meeting_display_title(
+            result["meeting_id"],
+            result["meeting_title"],
+            meeting_title_overrides,
+        )
+        passage_turns = passage.get("turns") or []
+        if not passage_turns:
+            passage_turns = [{
+                "turn_id": str(passage.get("passage_id") or "PASSAGE"),
+                "start": passage.get("start", 0),
+                "end": passage.get("end", passage.get("start", 0)),
+                "text": passage.get("text", ""),
+            }]
+        for passage_turn in passage_turns:
+            original_turn_id = str(passage_turn.get("turn_id") or "").strip()
+            key = (result["meeting_id"], original_turn_id)
+            if original_turn_id and key in seen_turns:
+                continue
+            if original_turn_id:
+                seen_turns.add(key)
+            full_turn = result["conversation_by_id"].get(original_turn_id, {})
+            text = str(passage_turn.get("text") or full_turn.get("text") or "").strip()
+            if not text:
+                continue
+            start = float(passage_turn.get("start", full_turn.get("start", 0)))
+            end = float(passage_turn.get("end", full_turn.get("end", start)))
+            speaker_id = str(full_turn.get("speaker_id") or "").strip()
+            raw_speaker_name = (
+                passage_turn.get("speaker_name")
+                or full_turn.get("speaker_name")
+            )
+            identity = result["identity_map"].get(speaker_id, {})
+            speaker_name = _source_speaker_name(
+                speaker_id,
+                original_turn_id,
+                raw_speaker_name,
+                identity,
+            )
+
+            turn_id = f"TURN_{next_turn_number:06d}"
+            next_turn_number += 1
+            timestamp = format_timestamp(start)
+            line = (
+                f"[{turn_id}] [{meeting_title} | {timestamp}] "
+                f"[{speaker_name}] {text}"
+            )
+            if context_lines and sum(map(len, context_lines)) + len(line) > max_chars:
+                continue
+            context_lines.append(line)
+            context_turn = {
+                "turn_id": turn_id,
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name,
+                "meeting_id": result["meeting_id"],
+                "meeting_title": meeting_title,
+                "start": start,
+                "end": end,
+                "text": text,
+                "passage_id": passage.get("passage_id"),
+                "relevance_score": result["score"],
+                "identity_status": identity.get("identity_status", "UNKNOWN"),
+            }
+            context_turns.append(context_turn)
+            sources.append({
+                **context_turn,
+                "timestamp": timestamp,
+                "is_retrieved_evidence": True,
+            })
+
+    return "\n".join(context_lines), context_turns, sources
+
+
+def _build_global_corpus_turns(indexes, meeting_title_overrides=None):
+    meeting_title_overrides = meeting_title_overrides or {}
+    conversation = []
+    summary_conversation = []
+
+    for index in indexes:
+        meeting = index["meeting"]
+        meeting_id = meeting["id"]
+        meeting_title = _meeting_display_title(
+            meeting_id,
+            meeting["title"],
+            meeting_title_overrides,
+        )
+        identity_map = index.get("identity_map") or {}
+        local_turns = sorted(
+            index["conversation_by_id"].values(),
+            key=lambda turn: float(turn.get("start", 0)),
+        )
+        for local_turn in local_turns:
+            text = str(local_turn.get("text") or "").strip()
+            if not text:
+                continue
+            speaker_id = str(local_turn.get("speaker_id") or "").strip() or "UNKNOWN"
+            identity = identity_map.get(speaker_id, {})
+            speaker_name = _source_speaker_name(
+                speaker_id,
+                str(local_turn.get("turn_id") or ""),
+                local_turn.get("speaker_name"),
+                identity,
+            )
+            turn_id = f"TURN_{len(conversation) + 1:06d}"
+            start = float(local_turn.get("start", 0))
+            turn = {
+                "turn_id": turn_id,
+                "speaker_id": speaker_id,
+                "speaker_name": speaker_name,
+                "identity_status": (
+                    "VERIFIED"
+                    if speaker_name != "Participant speaking"
+                    else "UNKNOWN"
+                ),
+                "meeting_id": meeting_id,
+                "meeting_title": meeting_title,
+                "start": start,
+                "end": float(local_turn.get("end", start)),
+                "text": text,
+                "corpus_position": len(conversation),
+            }
+            conversation.append(turn)
+            summary_conversation.append({
+                **turn,
+                "speaker_id": "UNKNOWN",
+            })
+
+    return conversation, summary_conversation
+
+
+def _summarize_global_meetings(summary_conversation, question):
+    meetings = {}
+    for turn in summary_conversation:
+        meeting_id = str(turn.get("meeting_id") or "").strip()
+        if not meeting_id:
+            continue
+        meeting = meetings.setdefault(meeting_id, {
+            "meeting_id": meeting_id,
+            "meeting_title": str(turn.get("meeting_title") or "Meeting").strip(),
+            "turns": [],
+        })
+        meeting["turns"].append(turn)
+
+    summaries = []
+    for meeting in meetings.values():
+        entry = {
+            "meeting_id": meeting["meeting_id"],
+            "meeting_title": meeting["meeting_title"],
+        }
+        try:
+            entry["summary"] = summarize_full_meeting(
+                meeting["turns"],
+                question=question,
+            )
+        except RuntimeError as exc:
+            print(
+                "[GLOBAL SUMMARY ERROR] "
+                f"Meeting {meeting['meeting_id']}: {exc}"
+            )
+            entry["summary"] = _empty_meeting_summary()
+            entry["error"] = str(exc)
+        summaries.append(entry)
+    return summaries
+
+
+def _format_global_meeting_summaries(meeting_summaries):
+    if not meeting_summaries:
+        return "No transcript turns were available in the processed meetings."
+
+    lines = []
+    for entry in meeting_summaries:
+        summary = entry["summary"]
+        title = entry["meeting_title"]
+        overview = str(summary.get("meeting_overview") or "").strip()
+        overview_ids = summary.get("_overview_supporting_turn_ids") or []
+        supported_overview = bool(overview and overview_ids)
+        lines.extend(["", f"### {title}"])
+        if entry.get("error"):
+            lines.append(
+                "The local model couldn't complete this meeting's summary. "
+                "Please retry this question."
+            )
+            continue
+        if supported_overview:
+            lines.append(overview)
+        else:
+            lines.append("No transcript-supported overview was produced.")
+
+        points = []
+        for field in (
+            "main_topics",
+            "important_points",
+            "decisions",
+            "problems_and_concerns",
+            "action_items",
+            "deadlines",
+        ):
+            for item in summary.get(field) or []:
+                if not item.get("supporting_turn_ids"):
+                    continue
+                text = str(
+                    item.get("text")
+                    or item.get("task")
+                    or item.get("decision")
+                    or ""
+                ).strip()
+                if text and text not in points:
+                    points.append(text)
+                if len(points) == 2:
+                    break
+            if len(points) == 2:
+                break
+        lines.extend(f"- {point}" for point in points)
+
+    return "\n".join(lines).strip()
+
+
+def _global_summary_source_ids(meeting_summaries, max_per_meeting=3):
+    turn_ids = []
+    for entry in meeting_summaries:
+        summary = entry["summary"]
+        selected = []
+
+        for turn_id in summary.get("_overview_supporting_turn_ids") or []:
+            if turn_id not in selected:
+                selected.append(turn_id)
+
+        for field in (
+            "main_topics",
+            "important_points",
+            "decisions",
+            "problems_and_concerns",
+            "action_items",
+            "deadlines",
+        ):
+            for item in summary.get(field) or []:
+                for turn_id in item.get("supporting_turn_ids") or []:
+                    if turn_id not in selected:
+                        selected.append(turn_id)
+                    if len(selected) >= max_per_meeting:
+                        break
+                if len(selected) >= max_per_meeting:
+                    break
+            if len(selected) >= max_per_meeting:
+                break
+
+        turn_ids.extend(selected[:max_per_meeting])
+    return list(dict.fromkeys(turn_ids))
+
+
+def _global_sources_for_turn_ids(turn_ids, conversation):
+    wanted_ids = set(turn_ids)
+    sources = []
+    seen = set()
+    for turn in conversation:
+        turn_id = str(turn.get("turn_id") or "").strip()
+        if turn_id not in wanted_ids or turn_id in seen:
+            continue
+        seen.add(turn_id)
+        start = float(turn.get("start", 0))
+        sources.append({
+            "turn_id": turn_id,
+            "speaker_id": turn.get("speaker_id") or "UNKNOWN",
+            "speaker_name": _source_speaker_name(
+                turn.get("speaker_id"),
+                turn_id,
+                turn.get("speaker_name"),
+            ),
+            "identity_status": turn.get("identity_status", "UNKNOWN"),
+            "meeting_id": turn["meeting_id"],
+            "meeting_title": turn["meeting_title"],
+            "timestamp": format_timestamp(start),
+            "start": start,
+            "end": float(turn.get("end", start)),
+            "text": str(turn.get("text") or "").strip(),
+            "passage_id": None,
+            "relevance_score": 0.0,
+            "is_retrieved_evidence": True,
+        })
+    return sources
+
+
+def _global_chat_coverage(recordings, indexes):
+    indexed_ids = {
+        str(index["meeting"].get("id"))
+        for index in indexes
+        if isinstance(index.get("meeting"), dict)
+    }
+    excluded = [
+        {
+            "id": str(recording.get("id") or ""),
+            "title": str(recording.get("title") or "Untitled meeting"),
+            "status": str(
+                recording.get("status_label")
+                or recording.get("status")
+                or "Not ready to chat"
+            ),
+        }
+        for recording in recordings
+        if str(recording.get("id") or "") not in indexed_ids
+    ]
+    return {
+        "indexed_meetings": len(indexed_ids),
+        "excluded_meetings": excluded,
+        "complete": not excluded,
+    }
+
+
+def _append_global_coverage_note(answer, coverage):
+    excluded = coverage["excluded_meetings"]
+    if not excluded:
+        return answer
+
+    titles = [
+        f"{item['title']} ({item['status']})"
+        for item in excluded[:5]
+    ]
+    remaining = len(excluded) - len(titles)
+    if remaining:
+        titles.append(f"and {remaining} more")
+    note = (
+        f"**Coverage note:** This answer uses "
+        f"{coverage['indexed_meetings']} processed meeting(s). "
+        f"{len(excluded)} recording(s) are not searchable: "
+        + ", ".join(titles)
+        + "."
+    )
+    return f"{answer}\n\n{note}".strip()
+
+
 # ============================================================
 # 10. BUILD CONTEXT AND EVIDENCE
 # ============================================================
@@ -1364,6 +2321,11 @@ def build_context(
         sources.append({
             "turn_id": turn_id,
             "speaker_id": speaker_id,
+            "speaker_name": _source_speaker_name(
+                speaker_id,
+                turn_id,
+                turn.get("speaker_name"),
+            ),
             **identity,
             "timestamp": timestamp,
             "start": start,
@@ -1452,7 +2414,12 @@ def build_context(
 
 
 
-def validate_and_format_citations(answer, context):
+def validate_and_format_citations(
+    answer,
+    context,
+    conversation=None,
+    global_scope=False,
+):
 
     citation_pattern = re.compile(r"\[\[(TURN_\d+)\]\]")
 
@@ -1468,9 +2435,10 @@ def validate_and_format_citations(answer, context):
         re.findall(r"\[(TURN_\d+)\]", context)
     )
 
+    turns = diarized_conversation if conversation is None else conversation
     conversation_by_id = {
         str(turn.get("turn_id")): turn
-        for turn in diarized_conversation
+        for turn in turns
         if turn.get("turn_id")
     }
 
@@ -1500,19 +2468,73 @@ def validate_and_format_citations(answer, context):
         turn = conversation_by_id[turn_id]
 
         timestamp = format_timestamp(turn["start"])
+        if global_scope:
+            meeting_title = str(turn.get("meeting_title") or "Meeting").strip()
+            speaker_name = _source_speaker_name(
+                turn.get("speaker_id"),
+                turn_id,
+                turn.get("speaker_name"),
+            )
+            return f"[{meeting_title} | {timestamp} | {speaker_name}]"
 
-        speaker_id = (
-            str(turn.get("speaker_id") or "").strip() or "UNKNOWN"
+        speaker_id = str(turn.get("speaker_id") or "").strip() or "UNKNOWN"
+        speaker_name = _source_speaker_name(
+            speaker_id,
+            turn_id,
+            turn.get("speaker_name"),
         )
-
-        identity = _speaker_identity(speaker_id, turn_id)
-        if identity["identity_status"] == "VERIFIED":
-            return f"[{timestamp} | {identity['participant_name']}]"
-        return f"[{timestamp} | {speaker_id}]"
+        return f"[{timestamp} | {speaker_name}]"
 
     formatted = citation_pattern.sub(replace_citation, answer)
 
-    return _sanitize_internal_speaker_ids(formatted)
+    if global_scope:
+        formatted = _sanitize_internal_turn_ids(
+            _sanitize_global_speaker_ids(formatted, turns)
+        )
+    else:
+        formatted = _sanitize_model_text(formatted)
+    return formatted
+
+
+def _strip_inline_citations(text):
+    answer = str(text or "")
+    timestamp_answer_pattern = re.compile(
+        r"(^|[.!?]\s+)[^.!?\r\n]*\btimestamps?\b[^.!?\r\n]*"
+        r"[.!?]?",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    citation_pattern = re.compile(
+        r"\[\[TURN_[A-Za-z0-9_-]+\]\]|"
+        r"\[[^\]\r\n]*\b\d{2}:\d{2}:\d{2}\b[^\]\r\n]*\]"
+    )
+    answer = timestamp_answer_pattern.sub(
+        lambda match: (
+            match.group(1)
+            if citation_pattern.search(match.group(0))
+            else match.group(0)
+        ),
+        answer,
+    )
+    answer = re.sub(
+        r"\b(?:at|around|near)\s+"
+        r"(?:\[\[TURN_[A-Za-z0-9_-]+\]\]|"
+        r"\[[^\]\r\n]*\b\d{2}:\d{2}:\d{2}\b[^\]\r\n]*\])"
+        r"\s*,?\s*",
+        "",
+        answer,
+        flags=re.IGNORECASE,
+    )
+    answer = citation_pattern.sub("", answer)
+    answer = re.sub(r"\(\s*\)", "", answer)
+    answer = re.sub(r"[ \t]{2,}", " ", answer)
+    answer = re.sub(r" +([,.;!?])", r"\1", answer)
+    answer = re.sub(r"([.!?])\s*,\s*", r"\1 ", answer)
+    answer = re.sub(r",\s*(?=[.!?]|$)", "", answer)
+    answer = re.sub(r"\n{3,}", "\n\n", answer)
+    cleaned = answer.strip()
+    if not cleaned and citation_pattern.search(str(text or "")):
+        return "The relevant discussion moments are listed below."
+    return re.sub(r"^([a-z])", lambda match: match.group(1).upper(), cleaned)
 
 
 def call_ollama(messages, num_predict=600, temperature=0.1, json_mode=False):
@@ -1553,7 +2575,61 @@ def call_ollama(messages, num_predict=600, temperature=0.1, json_mode=False):
     return answer
 
 
-def generate_answer(question, history, context):
+def _call_ollama_with_repeat_recovery(
+    messages,
+    num_predict,
+    temperature,
+    json_mode=False,
+):
+    try:
+        return call_ollama(
+            messages,
+            num_predict=num_predict,
+            temperature=temperature,
+            json_mode=json_mode,
+        )
+    except RuntimeError as exc:
+        if "token repeat limit reached" not in str(exc).casefold():
+            raise
+
+        print(
+            "[WARNING] Ollama stopped generation after repeating tokens; "
+            "retrying once with a shorter output budget."
+        )
+        retry_messages = [
+            *messages,
+            {
+                "role": "user",
+                "content": (
+                    "The previous generation stopped because it repeated "
+                    "tokens. Regenerate the requested answer concisely, avoid "
+                    "repeating phrases, and preserve the required JSON "
+                    "structure and transcript citations."
+                ),
+            },
+        ]
+        retry_budget = max(128, min(num_predict // 2, 384))
+        try:
+            return call_ollama(
+                retry_messages,
+                num_predict=retry_budget,
+                temperature=0.0,
+                json_mode=json_mode,
+            )
+        except RuntimeError as retry_error:
+            raise RuntimeError(
+                "Ollama generation failed after a shorter retry: "
+                f"{retry_error}"
+            ) from retry_error
+
+
+def generate_answer(
+    question,
+    history,
+    context,
+    conversation=None,
+    global_scope=False,
+):
 
     if not context.strip():
 
@@ -1577,8 +2653,9 @@ MANDATORY OUTPUT RULES:
 4. Copy turn IDs exactly from the supplied evidence.
 5. Never output a factual sentence without a citation.
 6. Never infer or guess a participant name.
-7. Use a participant name only when marked VERIFIED. For an unresolved
-   speaker, use its canonical speaker ID; do not replace it with a generic label.
+7. Use a person's name only when it is present in the transcript evidence.
+   Never repeat a generated label such as "Speaker 2" or an internal speaker
+   ID. If no name is available, say "a participant" or omit the attribution.
 8. Focus on substantive discussion, decisions, progress, blockers, actions,
    deadlines, and open questions. Omit greetings, filler, repeated
    acknowledgements, and irrelevant side remarks unless asked about them.
@@ -1587,10 +2664,17 @@ MANDATORY OUTPUT RULES:
 11. Never add conclusions that are not directly supported.
 12. If a statement is uncertain, explicitly say so.
 13. Do not output citation IDs by themselves.
-14. For each evidence turn, use only the identity explicitly marked VERIFIED.
-15. Never transfer a person's name or speaker mapping across meetings.
-16. If identity evidence is UNKNOWN or UNVERIFIED, use the original speaker ID.
-17. Attribute statements only to the speaker associated with the cited turn.
+14. Never transfer a person's name or speaker mapping across meetings.
+15. Attribute statements only to the speaker associated with the cited turn.
+16. Treat TURN identifiers as citation markers only; never expose them outside
+    the required citation syntax.
+17. Synthesize the relevant discussion instead of returning raw transcript
+    chunks. When multiple people speak, distinguish their contributions and
+    preserve any agreement or disagreement.
+18. Put citation markers only at the end of factual sentences. Never use a
+    citation marker as a timestamp or place one in the middle of prose.
+19. If asked for timestamps, summarize the relevant discussion in your answer;
+    the application shows exact times and speakers in the transcript moments.
 
 REQUIRED STRUCTURE:
 
@@ -1604,6 +2688,28 @@ A response without valid [[TURN_XXXX]] citations is incorrect.
 A response containing only citations without an explanation is also incorrect.
 """
 
+
+    if global_scope:
+        system_prompt = system_prompt.replace(
+            "Never infer or guess a participant name.",
+            "Never infer a participant name beyond names present in transcript evidence.",
+        )
+        system_prompt += """
+For global search, evidence lines are verbatim turns from the original
+transcripts, selected after reviewing all processed meetings. Treat only those
+turns as factual evidence; do not trust assumptions from chat history or
+invent details from absent transcript context. Use a person's name only when
+present in the cited turn. Do not repeat generated labels such as "Speaker 2"
+or internal speaker IDs. When no name is available, describe the speaker as a
+participant or omit the attribution. Make clear which meeting contains each
+relevant fact. If the excerpts do not directly support an answer, say that the
+transcript evidence is insufficient.
+"""
+    elif speaker_display_names:
+        system_prompt = system_prompt.replace(
+            "Never infer or guess a participant name.",
+            "Never infer a participant name beyond names present in transcript evidence.",
+        )
 
     messages = [
         {
@@ -1634,22 +2740,41 @@ CURRENT QUESTION:
 
 INSTRUCTIONS:
 1. Answer the question directly in complete, meaningful sentences.
-2. Explain what was discussed. Do not respond with citations alone.
-3. Use a participant name only when the evidence marks it VERIFIED. Otherwise
-   identify the speaker with the canonical speaker ID from the evidence.
+2. Explain what was discussed in a concise, natural answer; do not return raw
+   transcript chunks or citations alone.
+3. Use a person's name only when it appears in the transcript evidence. Never
+   repeat generated labels such as "Speaker 2" or internal speaker IDs. If no
+   name is available, say "a participant" or omit the attribution.
 4. Cite every factual statement using the exact evidence ID, for example [[TURN_0158]].
 5. Use only evidence present in the transcript.
 6. Do not invent details, decisions, or speaker identities.
-7. If the evidence is insufficient, clearly say what cannot be established.
-8. Focus on meaningful content and omit filler or irrelevant conversation.
+7. If several people discuss the topic, explain each relevant contribution and
+   distinguish agreement or disagreement without overstating consensus.
+8. If the evidence is insufficient, clearly say what cannot be established.
+9. Focus on meaningful content and omit filler or irrelevant conversation.
 
 REQUIRED ANSWER FORMAT:
 - Provide a short introductory explanation.
-- Explain the relevant statements and identify who said them.
+- Attribute statements by a transcript-provided name when available; otherwise
+  refer to a participant without using a generated speaker label.
 - Use 2 to 4 complete sentences where the evidence supports it.
 
 IMPORTANT:
 Your response must contain explanatory text, not just citation IDs.
+"""
+
+    if global_scope:
+        user_prompt += """
+For global search, always make clear which meeting the evidence came from.
+Use transcript-provided names when available; otherwise refer to a participant.
+Do not repeat generated speaker labels or internal IDs. Verify every factual
+claim against the original transcript excerpts supplied above. If an excerpt
+does not support a claim, omit it rather than filling gaps with a guess.
+"""
+    elif speaker_display_names:
+        user_prompt += """
+Use names present in the transcript; otherwise refer to a participant. Do not
+repeat generated speaker labels or internal IDs.
 """
 
 
@@ -1658,13 +2783,73 @@ Your response must contain explanatory text, not just citation IDs.
         "content": user_prompt,
     })
 
+    unverifiable_answer = (
+        "I couldn't verify an answer from the retrieved transcript evidence. "
+        "Please rephrase the question or review the transcript moments."
+    )
+
     try:
-        answer = call_ollama(messages, num_predict=600, temperature=0.1)
-        print("[DEBUG] Raw Ollama answer:", repr(answer))
-        return validate_and_format_citations(
-            answer,
-            context
+        answer = _call_ollama_with_repeat_recovery(
+            messages,
+            num_predict=600,
+            temperature=0.1,
         )
+        print(
+            "[DEBUG] Ollama answer received; validating transcript citations."
+        )
+        formatted_answer = validate_and_format_citations(
+            answer,
+            context,
+            conversation=conversation,
+            global_scope=global_scope,
+        )
+        citation_failure_prefixes = (
+            "I couldn't produce an answer with verifiable",
+            "I couldn't verify the transcript references",
+        )
+        if not formatted_answer.startswith(citation_failure_prefixes):
+            return _sanitize_fallback_speaker_labels(
+                _strip_inline_citations(formatted_answer)
+            )
+
+        repair_messages = messages + [
+            {"role": "assistant", "content": answer},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous answer omitted valid citations. Keep its "
+                    "meaning, but add one or more exact [[TURN_XXXX]] citations "
+                    "from the supplied evidence to every factual sentence. "
+                    "Do not invent or alter facts, names, or speaker labels. "
+                    "Return only the corrected answer."
+                ),
+            },
+        ]
+        try:
+            repaired_answer = _call_ollama_with_repeat_recovery(
+                repair_messages,
+                num_predict=600,
+                temperature=0.1,
+            )
+        except RuntimeError as exc:
+            print(f"[WARNING] Citation repair request failed: {exc}")
+            return unverifiable_answer
+        formatted_repair = validate_and_format_citations(
+            repaired_answer,
+            context,
+            conversation=conversation,
+            global_scope=global_scope,
+        )
+        if not formatted_repair.startswith(citation_failure_prefixes):
+            return _sanitize_fallback_speaker_labels(
+                _strip_inline_citations(formatted_repair)
+            )
+
+        print(
+            "[WARNING] Ollama did not provide verifiable citations after "
+            "the repair attempt; refusing to return unverified model text."
+        )
+        return unverifiable_answer
     except RuntimeError:
         raise
 
@@ -1685,8 +2870,14 @@ def _format_turn_for_model(turn):
     timestamp = format_timestamp(turn.get("start", 0))
     speaker_id = str(turn.get("speaker_id", "")).strip() or "UNKNOWN"
     text = str(turn.get("text", "")).strip()
-    speaker_label = _speaker_context_label(speaker_id)
-    return f"[{turn_id}] [{timestamp}] [{speaker_label}] {text}"
+    speaker_label = _source_speaker_name(
+        speaker_id,
+        turn_id,
+        turn.get("speaker_name"),
+    )
+    meeting_title = str(turn.get("meeting_title") or "").strip()
+    location = f"[{meeting_title} | {timestamp}]" if meeting_title else f"[{timestamp}]"
+    return f"[{turn_id}] {location} [{speaker_label}] {text}"
 
 
 def chunk_transcript_turns(turns, max_chars=9000):
@@ -1699,7 +2890,11 @@ def chunk_transcript_turns(turns, max_chars=9000):
         and turn.get("turn_id")
         and str(turn.get("text", "")).strip()
     ]
-    ordered_turns.sort(key=lambda turn: float(turn.get("start", 0.0)))
+    ordered_turns.sort(
+        key=lambda turn: float(
+            turn.get("corpus_position", turn.get("start", 0.0))
+        )
+    )
 
     chunks = []
     current_turns = []
@@ -1782,7 +2977,7 @@ def parse_structured_response(content):
 
 
 def call_ollama_json(messages, num_predict=700, temperature=0.1):
-    response = call_ollama(
+    response = _call_ollama_with_repeat_recovery(
         messages,
         num_predict=num_predict,
         temperature=temperature,
@@ -1804,7 +2999,7 @@ def call_ollama_json(messages, num_predict=700, temperature=0.1):
                 ),
             },
         ]
-        repaired = call_ollama(
+        repaired = _call_ollama_with_repeat_recovery(
             repair_messages,
             num_predict=num_predict,
             temperature=0.0,
@@ -1855,7 +3050,7 @@ def _summary_item(
         (str(value.get(key, "")).strip() for key in text_keys if value.get(key)),
         "",
     )
-    text = _sanitize_internal_speaker_ids(text, turn_ids[0] if turn_ids else None)
+    text = _sanitize_model_text(text, turn_ids[0] if turn_ids else None)
     if not text or not turn_ids:
         return None
 
@@ -1866,8 +3061,12 @@ def _summary_item(
         for turn in turns
     ))
     speaker_names = list(dict.fromkeys(
-        _speaker_display_name(speaker_id, turn_ids[index] if index < len(turn_ids) else turn_ids[0])
-        for index, speaker_id in enumerate(speaker_ids)
+        _source_speaker_name(
+            turn.get("speaker_id"),
+            turn.get("turn_id"),
+            turn.get("speaker_name"),
+        )
+        for turn in turns
     ))
     normalized = {
         "text": text,
@@ -1877,14 +3076,14 @@ def _summary_item(
         "timestamp": timestamp,
     }
     if value.get("decision"):
-        normalized["decision"] = _sanitize_internal_speaker_ids(
+        normalized["decision"] = _sanitize_model_text(
             str(value["decision"]).strip()
         )
-        normalized["description"] = _sanitize_internal_speaker_ids(str(
+        normalized["description"] = _sanitize_model_text(str(
             value.get("description") or value["decision"]
         ).strip())
     if value.get("task"):
-        normalized["task"] = _sanitize_internal_speaker_ids(
+        normalized["task"] = _sanitize_model_text(
             str(value["task"]).strip()
         )
         cited_text_turns = [turn_lookup[turn_id] for turn_id in turn_ids]
@@ -1895,7 +3094,7 @@ def _summary_item(
             owner if _explicitly_supported_value(owner, cited_text_turns)
             else "Not specified"
         )
-        normalized["assigned_to"] = _sanitize_internal_speaker_ids(
+        normalized["assigned_to"] = _sanitize_model_text(
             normalized["assigned_to"]
         )
         normalized["deadline"] = (
@@ -1915,27 +3114,38 @@ def _summary_item(
             )
             else "Not specified"
         )
+        normalized["deadline"] = _sanitize_model_text(normalized["deadline"])
+    if "status" in normalized:
+        normalized["status"] = _sanitize_model_text(normalized["status"])
     return normalized
 
 
 def _normalize_meeting_summary(raw_summary, turns):
     turn_lookup = _turn_lookup(turns)
-    evidence_ids = _valid_turn_ids(
-        raw_summary.get("supporting_turn_ids"),
-        turn_lookup,
-    )
-    evidence_ids.extend(
+    overview_turn_ids = [
         turn_id for turn_id in re.findall(
             r"\[\[(TURN_[A-Za-z0-9_-]+)\]\]",
             str(raw_summary.get("meeting_overview", "")),
         )
-        if turn_id in turn_lookup and turn_id not in evidence_ids
+        if turn_id in turn_lookup
+    ]
+    evidence_ids = _valid_turn_ids(
+        raw_summary.get("supporting_turn_ids"),
+        turn_lookup,
+    )
+    if not overview_turn_ids and evidence_ids:
+        overview_turn_ids = evidence_ids[:1]
+    evidence_ids.extend(
+        turn_id for turn_id in overview_turn_ids if turn_id not in evidence_ids
     )
 
+    raw_overview = str(raw_summary.get("meeting_overview") or "")
     normalized = {
-        "meeting_overview": _sanitize_internal_speaker_ids(
-            raw_summary.get("meeting_overview") or ""
-        ).strip(),
+        "meeting_overview": _sanitize_model_text(
+            raw_overview,
+            overview_turn_ids[0] if overview_turn_ids else None,
+        ),
+        "_overview_supporting_turn_ids": list(dict.fromkeys(overview_turn_ids)),
     }
     for field in SUMMARY_LIST_FIELDS:
         raw_items = raw_summary.get(field, [])
@@ -1964,9 +3174,10 @@ def _normalize_meeting_summary(raw_summary, turns):
                 str(turn_lookup[turn_id].get("speaker_id", "")).strip() or "UNKNOWN",
                 turn_id,
             ),
-            "speaker_name": _speaker_display_name(
+            "speaker_name": _source_speaker_name(
                 str(turn_lookup[turn_id].get("speaker_id", "")).strip() or "UNKNOWN",
                 turn_id,
+                turn_lookup[turn_id].get("speaker_name"),
             ),
             "text": str(turn_lookup[turn_id].get("text", "")).strip(),
         }
@@ -1989,8 +3200,13 @@ def _empty_meeting_summary():
     }
 
 
-def _aggregate_summary_batch(summaries):
+def _aggregate_summary_batch(summaries, question=None):
     serialized_summaries = json.dumps(summaries, ensure_ascii=False)
+    question_instruction = (
+        f" Give extra attention to answering this user question: {question}"
+        if question
+        else ""
+    )
     aggregate_messages = [
         {
             "role": "system",
@@ -2009,6 +3225,7 @@ def _aggregate_summary_batch(summaries):
                 "blockers, actions, deadlines, and open questions. Omit filler, "
                 "repeated acknowledgements, and irrelevant side remarks while "
                 "preserving important context and qualifications."
+                f"{question_instruction}"
             ),
         },
         {
@@ -2018,14 +3235,19 @@ def _aggregate_summary_batch(summaries):
                 f"{serialized_summaries}\n\n"
                 "Keep the categories separate and include only "
                 "transcript-supported information."
+                + (
+                    f"\nPrioritize coverage relevant to: {question}"
+                    if question
+                    else ""
+                )
             ),
         },
     ]
-    return parse_structured_response(call_ollama(
+    return call_ollama_json(
         aggregate_messages,
         num_predict=1200,
         temperature=0.1,
-    ))
+    )
 
 
 def _batch_summary_objects(summaries, max_chars):
@@ -2047,7 +3269,11 @@ def _batch_summary_objects(summaries, max_chars):
     return batches
 
 
-def summarize_full_meeting(turns=None, max_chunk_chars=9000):
+def summarize_full_meeting(
+    turns=None,
+    max_chunk_chars=SUMMARY_CHUNK_MAX_CHARS,
+    question=None,
+):
     source_turns = diarized_conversation if turns is None else turns
     chunks = chunk_transcript_turns(source_turns, max_chars=max_chunk_chars)
     if not chunks:
@@ -2065,10 +3291,18 @@ def summarize_full_meeting(turns=None, max_chunk_chars=9000):
                     "actions, deadlines, and open questions. Omit greetings, "
                     "filler, repeated acknowledgements, and irrelevant side "
                     "remarks, but preserve important context and qualifications. "
-                    "Use participant names only when the evidence marks them "
-                    "VERIFIED; otherwise retain canonical speaker IDs. "
+                    "Use a participant's name only when it is present as a "
+                    "verified name in the supplied evidence; otherwise say "
+                    "'Participant speaking'. Never repeat a speaker ID or a "
+                    "generated speaker label. "
                     "Return only JSON with summary and key_points, where each "
-                    "key point has text and supporting_turn_ids."
+                    "key point has text and supporting_turn_ids. Return no more "
+                    "than four key points for this segment."
+                    + (
+                        f" Pay particular attention to: {question}"
+                        if question
+                        else ""
+                    )
                 ),
             },
             {
@@ -2082,11 +3316,11 @@ def summarize_full_meeting(turns=None, max_chunk_chars=9000):
                 ),
             },
         ]
-        chunk_summaries.append(parse_structured_response(call_ollama(
+        chunk_summaries.append(call_ollama_json(
             messages,
             num_predict=700,
             temperature=0.1,
-        )))
+        ))
 
     aggregate_inputs = chunk_summaries
     for _ in range(8):
@@ -2098,7 +3332,7 @@ def summarize_full_meeting(turns=None, max_chunk_chars=9000):
             SUMMARY_AGGREGATION_MAX_CHARS,
         )
         aggregate_inputs = [
-            _aggregate_summary_batch(batch)
+            _aggregate_summary_batch(batch, question=question)
             for batch in batches
         ]
     else:
@@ -2106,11 +3340,35 @@ def summarize_full_meeting(turns=None, max_chunk_chars=9000):
             "Could not reduce meeting summaries below the model context budget."
         )
 
-    final_result = _aggregate_summary_batch(aggregate_inputs)
+    final_result = _aggregate_summary_batch(
+        aggregate_inputs,
+        question=question,
+    )
+    result_budget = (
+        GLOBAL_SUMMARY_RESULT_MAX_CHARS
+        if question
+        else SUMMARY_AGGREGATION_MAX_CHARS
+    )
+    for _ in range(8):
+        if len(json.dumps(final_result, ensure_ascii=False)) <= result_budget:
+            break
+        final_result = _aggregate_summary_batch(
+            [final_result],
+            question=question,
+        )
+    else:
+        raise RuntimeError(
+            "Could not reduce the final meeting summary below the context budget."
+        )
     return _normalize_meeting_summary(final_result, source_turns)
 
 
-def _extract_items_by_chunks(turns, item_name, instruction, max_chunk_chars):
+def _extract_items_by_chunks(
+    turns,
+    item_name,
+    instruction,
+    max_chunk_chars=SUMMARY_CHUNK_MAX_CHARS,
+):
     chunks = chunk_transcript_turns(turns, max_chars=max_chunk_chars)
     if not chunks:
         return []
@@ -2139,11 +3397,11 @@ def _extract_items_by_chunks(turns, item_name, instruction, max_chunk_chars):
                 ),
             },
         ]
-        parsed = parse_structured_response(call_ollama(
+        parsed = call_ollama_json(
             messages,
             num_predict=700,
             temperature=0.1,
-        ))
+        )
         items = parsed.get(item_name, [])
         if isinstance(items, dict):
             items = [items]
@@ -2203,14 +3461,22 @@ def extract_meeting_decisions(turns=None, max_chunk_chars=9000):
             raw_item.get("supporting_turn_ids") or raw_item.get("turn_ids"),
             turn_lookup,
         )
-        decision = str(raw_item.get("decision", "")).strip()
-        if not decision or not turn_ids:
+        if not turn_ids:
+            continue
+        decision = _sanitize_model_text(
+            str(raw_item.get("decision", "")).strip(),
+            turn_ids[0],
+        )
+        if not decision:
             continue
 
         cited_turns = [turn_lookup[turn_id] for turn_id in turn_ids]
         record = {
             "decision": decision,
-            "description": str(raw_item.get("description") or decision).strip(),
+            "description": _sanitize_model_text(
+                str(raw_item.get("description") or decision).strip(),
+                turn_ids[0],
+            ),
             "supporting_turn_ids": turn_ids,
             "speaker_ids": list(dict.fromkeys(
                 str(turn.get("speaker_id", "")).strip() or "UNKNOWN"
@@ -2262,8 +3528,13 @@ def extract_meeting_action_items(turns=None, max_chunk_chars=9000):
             raw_item.get("supporting_turn_ids") or raw_item.get("turn_ids"),
             turn_lookup,
         )
-        task = str(raw_item.get("task", "")).strip()
-        if not task or not turn_ids:
+        if not turn_ids:
+            continue
+        task = _sanitize_model_text(
+            str(raw_item.get("task", "")).strip(),
+            turn_ids[0],
+        )
+        if not task:
             continue
 
         cited_turns = [turn_lookup[turn_id] for turn_id in turn_ids]
@@ -2276,6 +3547,9 @@ def extract_meeting_action_items(turns=None, max_chunk_chars=9000):
             deadline = "Not specified"
         if not _explicitly_supported_value(status, cited_turns):
             status = "Not specified"
+        owner = _sanitize_model_text(owner, turn_ids[0])
+        deadline = _sanitize_model_text(deadline, turn_ids[0])
+        status = _sanitize_model_text(status, turn_ids[0])
 
         record = {
             "task": task,
@@ -2311,7 +3585,7 @@ def _format_citations(turn_ids):
         speaker_id = str(turn.get("speaker_id", "")).strip() or "UNKNOWN"
         citation = (
             f"[{format_timestamp(turn.get('start', 0))} | "
-            f"{_speaker_display_name(speaker_id, str(turn_id))}]"
+            f"{_source_speaker_name(speaker_id, str(turn_id), turn.get('speaker_name'))}]"
         )
         if citation not in seen:
             seen.add(citation)
@@ -2319,17 +3593,12 @@ def _format_citations(turn_ids):
     return " ".join(citations)
 
 
-def _format_inline_turn_citations(text):
-    citation_pattern = re.compile(r"\[\[(TURN_[A-Za-z0-9_-]+)\]\]")
-    formatted = citation_pattern.sub(
-        lambda match: _format_citations([match.group(1)]),
-        str(text),
-    )
-    return _sanitize_internal_speaker_ids(formatted)
-
-
 def _format_summary_answer(summary):
-    lines = [_format_inline_turn_citations(summary["meeting_overview"])]
+    overview = str(summary.get("meeting_overview") or "")
+    overview_citations = _format_citations(
+        summary.get("_overview_supporting_turn_ids", [])
+    )
+    lines = [_sanitize_model_text(f"{overview} {overview_citations}".strip())]
     headings = {
         "main_topics": "Main topics",
         "important_points": "Important points",
@@ -2351,7 +3620,7 @@ def _format_summary_answer(summary):
             if text:
                 lines.append(f"- {text} {citation}".rstrip())
 
-    return "\n".join(lines)
+    return _sanitize_model_text("\n".join(lines))
 
 
 def _format_extraction_answer(items, kind):
@@ -2374,7 +3643,7 @@ def _format_extraction_answer(items, kind):
                 f"deadline: {item['deadline']}; status: {item['status']} "
                 f"{citations}"
             )
-    return "\n".join(lines)
+    return _sanitize_model_text("\n".join(lines))
 
 
 # ============================================================
@@ -2492,6 +3761,25 @@ def list_meetings():
     return {
         "meetings": discover_recordings()
     }
+
+
+@app.get("/api/meetings/{meeting_id}/video")
+def stream_meeting_video(meeting_id: str):
+    meeting = next(
+        (item for item in discover_recordings() if item.get("id") == meeting_id),
+        None,
+    )
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="Meeting not found.")
+
+    video_path = Path(meeting["path"]) / "original.mp4"
+    if not video_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="The original video is not available for this meeting.",
+        )
+
+    return FileResponse(video_path, media_type="video/mp4")
 
 
 def _manual_identity_store() -> ManualIdentityStore:
@@ -2735,6 +4023,171 @@ def chat(request: ChatRequest):
         )
 
     try:
+        if request.scope == "global":
+            classification = classify_query(question)
+            recordings = discover_recordings()
+            indexes = _global_search_indexes(recordings)
+            coverage = _global_chat_coverage(recordings, indexes)
+            retrieval_query = _contextualize_retrieval_query(
+                question,
+                request.history,
+            )
+            if _is_global_full_corpus_request(question, classification):
+                conversation, summary_conversation = _build_global_corpus_turns(
+                    indexes,
+                    request.meeting_title_overrides,
+                )
+                cache_material = [
+                    question.strip().casefold(),
+                    retrieval_query.casefold(),
+                    [
+                        (
+                            turn["meeting_id"],
+                            turn["meeting_title"],
+                            turn["start"],
+                            turn["end"],
+                            turn["speaker_name"],
+                            turn["text"],
+                        )
+                        for turn in conversation
+                    ],
+                ]
+                cache_key = hashlib.sha256(
+                    json.dumps(
+                        cache_material,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                meeting_summaries = _global_summary_cache.get(cache_key)
+                if meeting_summaries is None:
+                    meeting_summaries = _summarize_global_meetings(
+                        summary_conversation,
+                        retrieval_query,
+                    )
+                    if not any(
+                        entry.get("error")
+                        for entry in meeting_summaries
+                    ):
+                        if len(_global_summary_cache) >= GLOBAL_SUMMARY_CACHE_SIZE:
+                            _global_summary_cache.pop(
+                                next(iter(_global_summary_cache))
+                            )
+                        _global_summary_cache[cache_key] = meeting_summaries
+
+                answer = _append_global_coverage_note(
+                    _format_global_meeting_summaries(meeting_summaries),
+                    coverage,
+                )
+                evidence_ids = _global_summary_source_ids(
+                    meeting_summaries,
+                )
+                all_sources = _global_sources_for_turn_ids(
+                    evidence_ids,
+                    conversation,
+                )
+                sources_by_meeting = {}
+                for source in all_sources:
+                    sources_by_meeting[source["meeting_id"]] = (
+                        sources_by_meeting.get(source["meeting_id"], 0) + 1
+                    )
+                matched_meetings = [
+                    {
+                        "id": entry["meeting_id"],
+                        "title": entry["meeting_title"],
+                        "score": 0.0,
+                        "passage_count": sources_by_meeting.get(
+                            entry["meeting_id"],
+                            0,
+                        ),
+                    }
+                    for entry in meeting_summaries
+                ]
+                return {
+                    "answer": answer,
+                    "scope": "global",
+                    "analysis_scope": "all_processed_meetings",
+                    "classification": classification,
+                    "coverage": coverage,
+                    "summary_failures": [
+                        {
+                            "meeting_id": entry["meeting_id"],
+                            "meeting_title": entry["meeting_title"],
+                            "reason": (
+                                "The local model could not complete this "
+                                "meeting summary."
+                            ),
+                        }
+                        for entry in meeting_summaries
+                        if entry.get("error")
+                    ],
+                    "evidence": all_sources,
+                    "sources": all_sources,
+                    "matched_meetings": matched_meetings,
+                    "retrieved_passages": [],
+                }
+
+            results = retrieve_global_passages(
+                retrieval_query,
+                indexes=indexes,
+            )
+            context, context_turns, sources = build_global_context(
+                results,
+                meeting_title_overrides=request.meeting_title_overrides,
+            )
+            answer = generate_answer(
+                question,
+                request.history,
+                context,
+                conversation=context_turns,
+                global_scope=True,
+            )
+            answer = _append_global_coverage_note(answer, coverage)
+            meeting_matches = {}
+            for item in results:
+                match = meeting_matches.setdefault(item["meeting_id"], {
+                    "id": item["meeting_id"],
+                    "title": _meeting_display_title(
+                        item["meeting_id"],
+                        item["meeting_title"],
+                        request.meeting_title_overrides,
+                    ),
+                    "score": item["score"],
+                    "passage_count": 0,
+                })
+                match["score"] = max(match["score"], item["score"])
+                match["passage_count"] += 1
+            matched_meetings = sorted(
+                meeting_matches.values(),
+                key=lambda item: item["score"],
+                reverse=True,
+            )
+            return {
+                "answer": answer,
+                "scope": "global",
+                "classification": classification,
+                "coverage": coverage,
+                "evidence": sources[:20],
+                "sources": sources[:20],
+                "matched_meetings": matched_meetings,
+                "retrieved_passages": [
+                    {
+                        "passage_id": item["passage"].get("passage_id"),
+                        "meeting_id": item["meeting_id"],
+                        "meeting_title": _meeting_display_title(
+                            item["meeting_id"],
+                            item["meeting_title"],
+                            request.meeting_title_overrides,
+                        ),
+                        "score": round(item["score"], 4),
+                        "start": format_timestamp(item["passage"].get("start", 0)),
+                        "end": format_timestamp(item["passage"].get("end", 0)),
+                        "speaker_names": item["passage"].get("speaker_names", []),
+                        "text": item["passage"].get("text", ""),
+                    }
+                    for item in results
+                ],
+            }
 
         # Load the exact requested meeting.
         if request.recording_id:
@@ -2751,9 +4204,11 @@ def chat(request: ChatRequest):
 
         if _is_full_meeting_summary_request(question, classification):
             summary = summarize_full_meeting()
+            answer = _format_summary_answer(summary)
+            summary.pop("_overview_supporting_turn_ids", None)
             evidence = summary.get("supporting_evidence", [])
             return {
-                "answer": _format_summary_answer(summary),
+                "answer": answer,
                 "classification": classification,
                 "meeting_summary": summary,
                 "decisions": summary.get("decisions", []),
@@ -2802,8 +4257,12 @@ def chat(request: ChatRequest):
             }
 
         # Retrieve evidence using the question type in the retrieval strategy.
-        results = retrieve_passages(
+        retrieval_query = _contextualize_retrieval_query(
             question,
+            request.history,
+        )
+        results = retrieve_passages(
+            retrieval_query,
             classification=classification,
         )
 
@@ -2908,6 +4367,30 @@ def _is_full_meeting_summary_request(question, classification):
     )
 
 
+def _is_global_full_corpus_request(question, classification):
+    normalized = re.sub(r"\s+", " ", question.casefold()).strip()
+    broad_question = re.search(
+        r"\bwhat(?:'s| is| are| was| were)?\s+going on\b.*\bmeetings?\b"
+        r"|\bwhat (?:is|are) (?:happening|going on)\b.*\bmeetings?\b"
+        r"|\bwhat (?:are|is) (?:the\s+|these\s+|all\s+)?meetings?\b"
+        r"|\bcore of (?:this|the|that) meeting\b"
+        r"|\bwhat (?:is|was|are) (?:this|the|that|these|all)\s+meetings?\s+about\b"
+        r"|\bwhat (?:was|were) discussed\b.*\bmeetings?\b"
+        r"|\b(?:important|key|main) discussion "
+        r"(?:timestamps?|moments?|points?)\b"
+        r"|\bshow me the important discussion timestamps\b",
+        normalized,
+    )
+    return bool(
+        broad_question
+        or classification.get("requires_full_meeting")
+        or classification.get("query_type") in {
+            "meeting_summary",
+            "full_meeting",
+        }
+    )
+
+
 def _sources_for_turn_ids(turn_ids):
     wanted_ids = set(turn_ids)
     sources = []
@@ -2926,6 +4409,12 @@ def _sources_for_turn_ids(turn_ids):
         sources.append({
             "turn_id": turn_id,
             "speaker_id": speaker_id,
+            "speaker_name": _source_speaker_name(
+                speaker_id,
+                turn_id,
+                turn.get("speaker_name"),
+                identity,
+            ),
             **identity,
             "timestamp": format_timestamp(start),
             "start": start,

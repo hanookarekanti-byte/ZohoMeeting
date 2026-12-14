@@ -1,4 +1,7 @@
+import json
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 import tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -7,6 +10,141 @@ import app
 
 
 class ChatApiCompatibilityTests(unittest.TestCase):
+    def test_hybrid_fallback_labels_group_actual_speakers_not_transcript_rows(self):
+        named_turns = [
+            {"start": 0.0, "end": 1.0, "speaker_name": [], "text": "First turn."},
+            {"start": 1.0, "end": 2.0, "speaker_name": [], "text": "Second turn."},
+            {"start": 2.0, "end": 3.0, "speaker_name": [], "text": "Third turn."},
+            {"start": 3.0, "end": 4.0, "speaker_name": ["A"], "text": "Placeholder turn."},
+            {"start": 4.0, "end": 5.0, "speaker_name": ["Alice"], "text": "Named turn."},
+            {"start": 5.0, "end": 6.0, "speaker_name": [], "text": "Same speaker."},
+        ]
+        diarization_turns = [
+            {"speaker_id": "SPEAKER_07"},
+            {"speaker_id": "SPEAKER_07"},
+            {"speaker_id": "SPEAKER_09"},
+            {"speaker_id": "SPEAKER_11"},
+            {"speaker_id": "SPEAKER_03"},
+            {"speaker_id": "SPEAKER_03"},
+        ]
+
+        conversation, speaker_ids, display_names = app._build_hybrid_conversation(
+            named_turns,
+            diarization_turns,
+        )
+
+        self.assertEqual(
+            [turn["speaker_name"] for turn in conversation],
+            [
+                "Speaker 1",
+                "Speaker 1",
+                "Speaker 2",
+                "Speaker 3",
+                "Alice",
+                "Alice",
+            ],
+        )
+        self.assertEqual(conversation[0]["speaker_id"], conversation[1]["speaker_id"])
+        self.assertNotEqual(conversation[0]["speaker_id"], conversation[2]["speaker_id"])
+        self.assertEqual(conversation[4]["speaker_id"], conversation[5]["speaker_id"])
+        self.assertEqual(len(speaker_ids), 4)
+        self.assertNotIn("SPEAKER_07", display_names)
+
+    def test_hybrid_diarization_turn_alignment_is_checked_before_using_speaker_ids(self):
+        named_turns = [{
+            "start": 1.0,
+            "end": 2.0,
+            "speaker_name": [],
+            "text": "A transcript turn.",
+        }]
+        diarization_turns = [{
+            "start": 1.0,
+            "end": 2.0,
+            "speaker_id": "SPEAKER_01",
+            "text": "Different transcript text.",
+        }]
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            diarization_path = Path(temporary_directory) / "diarization.json"
+            diarization_path.write_text(
+                json.dumps({"turns": diarization_turns}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                app._load_hybrid_diarization_turns(
+                    {"hybrid_diarization_path": str(diarization_path)},
+                    named_turns,
+                )
+
+    def test_generate_answer_does_not_log_internal_turn_markers(self):
+        output = StringIO()
+        with (
+            patch.object(
+                app,
+                "call_ollama",
+                return_value="Grounded answer. [[TURN_000001]]",
+            ),
+            patch.object(
+                app,
+                "validate_and_format_citations",
+                return_value="Grounded answer. [00:00:10 | Speaker 1]",
+            ),
+            redirect_stdout(output),
+        ):
+            answer = app.generate_answer("What happened?", [], "context")
+
+        self.assertEqual(answer, "Grounded answer.")
+        self.assertNotIn("TURN_000001", output.getvalue())
+
+    def test_generate_answer_abstains_when_citations_cannot_be_verified(self):
+        question = "What did the team decide?"
+        context = "[TURN_000001] [00:00:10] The team discussed the plan."
+        answer = "They approved the new plan without evidence."
+
+        with patch.object(
+            app,
+            "call_ollama",
+            side_effect=[answer, answer],
+        ):
+            result = app.generate_answer(question, [], context)
+
+        self.assertEqual(
+            result,
+            "I couldn't verify an answer from the retrieved transcript "
+            "evidence. Please rephrase the question or review the transcript "
+            "moments.",
+        )
+        self.assertNotIn("approved the new plan", result)
+
+    def test_generate_answer_replaces_synthetic_speaker_labels_with_anonymous_roles(self):
+        answer_text = (
+            "Speaker 3 requested an update, and Speaker 4 agreed. "
+            "[[TURN_000001]]"
+        )
+        with (
+            patch.object(app, "call_ollama", return_value=answer_text),
+            patch.object(
+                app,
+                "validate_and_format_citations",
+                return_value=(
+                    "Speaker 3 requested an update, and Speaker 4 agreed. "
+                    "[00:00:10 | Speaker 3]"
+                ),
+            ),
+        ):
+            answer = app.generate_answer("What happened?", [], "context")
+
+        self.assertEqual(
+            answer,
+            "A participant requested an update, and another participant agreed.",
+        )
+        self.assertNotIn("Speaker 3", answer)
+        self.assertNotIn("Speaker 4", answer)
+        self.assertEqual(
+            app._sanitize_fallback_speaker_labels("Speaker reported an issue."),
+            "A participant reported an issue.",
+        )
+
     def test_only_verified_speaker_names_are_added_to_context_and_sources(self):
         original_map = app.speaker_identity_map
         original_conversation = app.diarized_conversation
@@ -43,12 +181,15 @@ class ChatApiCompatibilityTests(unittest.TestCase):
                 context, sources = app.build_context([])
 
             self.assertIn("VERIFIED participant: Verified Person", context)
+            self.assertNotIn("speaker ID:", context)
             self.assertNotIn("Candidate Person", context)
             self.assertEqual(sources[0]["participant_name"], "Verified Person")
             self.assertEqual(sources[1]["identity_status"], "UNKNOWN")
-            self.assertIn("SPEAKER_01", context)
+            self.assertIn("Speaker 2", context)
+            self.assertNotIn("Candidate Person", context)
             self.assertEqual(sources[1]["speaker_id"], "SPEAKER_01")
-            self.assertEqual(app._speaker_display_name("SPEAKER_01"), "SPEAKER_01")
+            self.assertEqual(sources[1]["speaker_name"], "Participant speaking")
+            self.assertEqual(app._speaker_display_name("SPEAKER_01"), "Speaker 2")
             self.assertNotIn("candidate_name", sources[1])
 
             indexed_sources = app._sources_for_turn_ids(["TURN_0001", "TURN_0002"])
@@ -59,7 +200,7 @@ class ChatApiCompatibilityTests(unittest.TestCase):
             app.speaker_identity_map = original_map
             app.diarized_conversation = original_conversation
 
-    def test_ollama_prompt_allows_only_verified_names_with_speaker_ids(self):
+    def test_ollama_prompt_avoids_generated_speaker_labels(self):
         original_map = app.speaker_identity_map
         original_conversation = app.diarized_conversation
         original_speaker_ids = app.diarized_speaker_ids
@@ -84,7 +225,7 @@ class ChatApiCompatibilityTests(unittest.TestCase):
         app.diarized_speaker_ids = ["SPEAKER_00"]
         context = (
             "[TURN_0001] [00:00:10] "
-            "[VERIFIED participant: Verified Person | SPEAKER_00] "
+            "[VERIFIED participant: Verified Person] "
             "Progress is on track."
         )
         try:
@@ -98,19 +239,157 @@ class ChatApiCompatibilityTests(unittest.TestCase):
             prompt = "\n".join(
                 message["content"] for message in call.call_args.args[0]
             )
-            self.assertIn("only when marked VERIFIED", prompt)
-            self.assertIn("canonical speaker ID", prompt)
+            self.assertIn("Never repeat a generated label", prompt)
+            self.assertIn("internal speaker ID", prompt)
+            self.assertIn("Synthesize the relevant discussion", prompt)
+            self.assertNotIn("canonical speaker ID", prompt)
             self.assertNotIn("Candidate Person", prompt)
             self.assertIn("Verified Person reported progress.", answer)
-            self.assertIn(
-                "[00:00:10 | Verified Person]",
-                answer,
-            )
+            self.assertNotIn("[", answer)
             self.assertNotIn("SPEAKER_00", answer)
         finally:
             app.speaker_identity_map = original_map
             app.diarized_conversation = original_conversation
             app.diarized_speaker_ids = original_speaker_ids
+
+    def test_hybrid_speaker_ids_are_formatted_as_readable_labels(self):
+        original_speaker_display_names = app.speaker_display_names
+        original_recording_id = app.selected_recording_id
+        app.speaker_display_names = {
+            "PIPELINE_SPEAKER_0001": "Asha",
+        }
+        app.selected_recording_id = "local_test"
+        context = "[TURN_0001] [00:00:10] [Asha] Progress is on track."
+        conversation = [{
+            "turn_id": "TURN_0001",
+            "speaker_id": "PIPELINE_SPEAKER_0001",
+            "speaker_name": "Asha",
+            "start": 10,
+            "end": 11,
+            "text": "Progress is on track.",
+        }]
+        try:
+            answer = app.validate_and_format_citations(
+                "PIPELINE_SPEAKER_0001 reported progress. TURN_0001. [[TURN_0001]]",
+                context,
+                conversation=conversation,
+            )
+            self.assertIn("[00:00:10 | Asha]", answer)
+            self.assertIn("Asha reported progress.", answer)
+            self.assertNotIn("PIPELINE_SPEAKER_0001", answer)
+            self.assertNotIn("TURN_0001", answer)
+        finally:
+            app.speaker_display_names = original_speaker_display_names
+            app.selected_recording_id = original_recording_id
+
+    def test_answer_retries_when_ollama_omits_citations(self):
+        context = (
+            "[TURN_0001] [00:00:10] [Speaker 2] "
+            "The launch is planned for Friday."
+        )
+        conversation = [{
+            "turn_id": "TURN_0001",
+            "speaker_id": "SPEAKER_01",
+            "start": 10,
+            "end": 11,
+            "text": "The launch is planned for Friday.",
+        }]
+        with patch.object(
+            app,
+            "call_ollama",
+            side_effect=[
+                "Speaker 2 said the launch is planned for Friday.",
+                "Speaker 2 said the launch is planned for Friday. [[TURN_0001]]",
+            ],
+        ) as call:
+            answer = app.generate_answer(
+                "When is the launch?",
+                [],
+                context,
+                conversation=conversation,
+            )
+
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(answer, "A participant said the launch is planned for Friday.")
+
+    def test_answer_abstains_if_ollama_citation_retry_fails(self):
+        context = (
+            "[TURN_0001] [00:00:10] [Speaker 2] "
+            "The launch is planned for Friday."
+        )
+        conversation = [{
+            "turn_id": "TURN_0001",
+            "speaker_id": "SPEAKER_01",
+            "speaker_name": "Speaker 2",
+            "start": 10,
+            "end": 11,
+            "text": "The launch is planned for Friday.",
+        }]
+        with patch.object(
+            app,
+            "call_ollama",
+            side_effect=[
+                "SPEAKER_01 said the launch is planned for Friday. TURN_9999. [[TURN_9999]]",
+                "Still no citation.",
+            ],
+        ) as call:
+            answer = app.generate_answer(
+                "When is the launch?",
+                [],
+                context,
+                conversation=conversation,
+            )
+
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(
+            answer,
+            "I couldn't verify an answer from the retrieved transcript "
+            "evidence. Please rephrase the question or review the transcript "
+            "moments.",
+        )
+        self.assertNotIn("launch is planned", answer)
+        self.assertNotIn("SPEAKER_01", answer)
+        self.assertNotIn("TURN_9999", answer)
+
+    def test_answer_abstains_if_citation_repair_request_errors(self):
+        context = "[TURN_0001] [00:00:10] The launch is planned for Friday."
+        with patch.object(
+            app,
+            "call_ollama",
+            side_effect=[
+                "The launch is planned for Friday.",
+                RuntimeError("Ollama is unavailable."),
+            ],
+        ):
+            answer = app.generate_answer("When is the launch?", [], context)
+
+        self.assertIn("couldn't verify an answer", answer)
+        self.assertNotIn("planned for Friday", answer)
+
+    def test_follow_up_retrieval_uses_prior_user_topic_not_assistant_claims(self):
+        history = [
+            app.ChatMessage(role="user", content="What happened with Project Atlas?"),
+            app.ChatMessage(role="assistant", content="It was approved on Friday."),
+        ]
+
+        self.assertEqual(
+            app._contextualize_retrieval_query("When is it due?", history),
+            "When is it due?\nPrevious user topic(s): "
+            "What happened with Project Atlas?",
+        )
+        self.assertEqual(
+            app._contextualize_retrieval_query("What happened at 10 AM?", history),
+            "What happened at 10 AM?",
+        )
+
+    def test_strips_internal_citations_and_timestamp_only_phrasing(self):
+        answer = app._strip_inline_citations(
+            "The key timestamps were [[TURN_000001]] to [[TURN_000002]]. "
+            "At [[TURN_000001]], Malavika shared the project status. "
+            "([00:00:10 | Malavika])"
+        )
+
+        self.assertEqual(answer, "Malavika shared the project status.")
 
     def test_summary_evidence_keeps_unresolved_speaker_ids(self):
         original_map = app.speaker_identity_map
@@ -125,9 +404,9 @@ class ChatApiCompatibilityTests(unittest.TestCase):
         try:
             summary = app._normalize_meeting_summary(
                 {
-                    "meeting_overview": "SPEAKER_01 discussed progress.",
+                    "meeting_overview": "SPEAKER_01 discussed progress. [[TURN_0001]]",
                     "important_points": [{
-                        "text": "SPEAKER_01 reported progress.",
+                        "text": "SPEAKER_01 reported progress. TURN_0001",
                         "supporting_turn_ids": ["TURN_0001"],
                     }],
                 },
@@ -136,15 +415,47 @@ class ChatApiCompatibilityTests(unittest.TestCase):
         finally:
             app.speaker_identity_map = original_map
 
-        self.assertIn("SPEAKER_01", summary["meeting_overview"])
+        self.assertIn("A participant", summary["meeting_overview"])
+        self.assertNotIn("TURN_0001", summary["meeting_overview"])
+        self.assertNotIn(
+            "TURN_0001",
+            summary["important_points"][0]["text"],
+        )
+        with patch.object(app, "diarized_conversation", turns):
+            answer = app._format_summary_answer(summary)
+        self.assertIn("[00:00:10 | Participant speaking]", answer)
+        self.assertNotIn("TURN_0001", answer)
         self.assertEqual(
             summary["important_points"][0]["speaker_names"],
-            ["SPEAKER_01"],
+            ["Participant speaking"],
         )
         self.assertEqual(
             summary["supporting_evidence"][0]["speaker_name"],
-            "SPEAKER_01",
+            "Participant speaking",
         )
+
+    def test_decision_extraction_sanitizes_internal_speaker_and_turn_ids(self):
+        turns = [{
+            "turn_id": "TURN_0001",
+            "speaker_id": "SPEAKER_01",
+            "start": 10,
+            "end": 11,
+            "text": "The project is underway.",
+        }]
+        with patch.object(
+            app,
+            "_extract_items_by_chunks",
+            return_value=[{
+                "decision": "SPEAKER_01 approved the plan. TURN_0001",
+                "description": "SPEAKER_01 confirmed it. TURN_0001",
+                "supporting_turn_ids": ["TURN_0001"],
+            }],
+        ):
+            decisions = app.extract_meeting_decisions(turns=turns)
+
+        self.assertEqual(decisions[0]["decision"], "A participant approved the plan.")
+        self.assertEqual(decisions[0]["description"], "A participant confirmed it.")
+        self.assertNotIn("TURN_0001", app._format_extraction_answer(decisions, "decision"))
 
     def test_semantic_retrieval_works_when_all_speakers_are_unknown(self):
         original_passages = app.passages
@@ -278,6 +589,335 @@ class ChatApiCompatibilityTests(unittest.TestCase):
         self.assertEqual(result["evidence"], [source])
         self.assertEqual(result["retrieved_passages"][0]["passage_id"], "PASSAGE_0001")
         self.assertEqual(result["selected_recording_id"], app.selected_recording_id)
+
+    def test_global_chat_returns_meeting_matches_without_loading_one_meeting(self):
+        request = app.ChatRequest(
+            question="When is it due?",
+            scope="global",
+            history=[
+                app.ChatMessage(
+                    role="user",
+                    content="Where did the team discuss the project blocker?",
+                ),
+                app.ChatMessage(
+                    role="assistant",
+                    content="The project was blocked during planning.",
+                ),
+            ],
+            meeting_title_overrides={"meeting-a": "My Project Sync"},
+        )
+        recordings = [{
+            "id": "meeting-a",
+            "title": "Project Sync",
+            "chat_available": True,
+            "status": "completed",
+        }]
+        indexes = [{"meeting": {"id": "meeting-a"}}]
+        retrieved = [{
+            "passage": {
+                "passage_id": "PASSAGE_0001",
+                "start": 10,
+                "end": 20,
+                "speaker_names": ["Asha"],
+                "text": "Asha: the project is blocked.",
+            },
+            "score": 0.02,
+            "meeting_id": "meeting-a",
+            "meeting_title": "Project Sync",
+        }]
+        sources = [{
+            "turn_id": "TURN_000001",
+            "meeting_id": "meeting-a",
+            "meeting_title": "Project Sync",
+            "timestamp": "00:00:10",
+            "speaker_name": "Asha",
+            "text": "The project is blocked.",
+        }]
+        with (
+            patch.object(app, "classify_query", return_value={"query_type": "general"}),
+            patch.object(app, "discover_recordings", return_value=recordings),
+            patch.object(app, "_global_search_indexes", return_value=indexes),
+            patch.object(
+                app,
+                "retrieve_global_passages",
+                return_value=retrieved,
+            ) as retrieve_global_passages,
+            patch.object(app, "build_global_context", return_value=("context", [], sources)) as build_context,
+            patch.object(app, "generate_answer", return_value="Grounded answer.") as generate,
+            patch.object(app, "load_recording") as load,
+        ):
+            result = app.chat(request)
+
+        load.assert_not_called()
+        build_context.assert_called_once_with(
+            retrieved,
+            meeting_title_overrides={"meeting-a": "My Project Sync"},
+        )
+        generate.assert_called_once()
+        self.assertEqual(result["scope"], "global")
+        self.assertEqual(result["coverage"]["indexed_meetings"], 1)
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertEqual(result["matched_meetings"][0]["id"], "meeting-a")
+        self.assertEqual(result["matched_meetings"][0]["title"], "My Project Sync")
+        self.assertEqual(result["retrieved_passages"][0]["meeting_title"], "My Project Sync")
+        self.assertEqual(generate.call_args.args[0], "When is it due?")
+        self.assertEqual(generate.call_args.args[1], request.history)
+        self.assertEqual(
+            retrieve_global_passages.call_args.args[0],
+            "When is it due?\nPrevious user topic(s): "
+            "Where did the team discuss the project blocker?",
+        )
+        self.assertIs(
+            retrieve_global_passages.call_args.kwargs["indexes"],
+            indexes,
+        )
+        self.assertEqual(result["sources"], sources)
+
+    def test_global_broad_question_summarizes_every_meeting_instead_of_top_k(self):
+        request = app.ChatRequest(
+            question="What is the core of this meeting?",
+            scope="global",
+        )
+        indexes = [
+            {
+                "meeting": {"id": "meeting-a", "title": "Planning"},
+                "conversation_by_id": {
+                    "TURN_0001": {
+                        "turn_id": "TURN_0001",
+                        "speaker_id": "SPEAKER_00",
+                        "speaker_name": "Speaker 4",
+                        "start": 10,
+                        "end": 11,
+                        "text": "The project is underway.",
+                    },
+                },
+                "identity_map": {},
+            },
+            {
+                "meeting": {"id": "meeting-b", "title": "Delivery"},
+                "conversation_by_id": {
+                    "TURN_0001": {
+                        "turn_id": "TURN_0001",
+                        "speaker_id": "SPEAKER_00",
+                        "speaker_name": "Maya",
+                        "start": 20,
+                        "end": 21,
+                        "text": "The team agreed on a launch date.",
+                    },
+                },
+                "identity_map": {},
+            },
+        ]
+        summaries = [
+            {
+                "meeting_overview": "Planning reviewed the project status.",
+                "_overview_supporting_turn_ids": ["TURN_000001"],
+                "main_topics": [{
+                    "text": "The project is underway.",
+                    "supporting_turn_ids": ["TURN_000001"],
+                }],
+                "important_points": [],
+                "decisions": [],
+                "problems_and_concerns": [],
+                "action_items": [],
+                "deadlines": [],
+                "unresolved_questions": [],
+                "supporting_evidence": [{"turn_id": "TURN_000001"}],
+            },
+            {
+                "meeting_overview": "Delivery discussed the launch date.",
+                "_overview_supporting_turn_ids": ["TURN_000002"],
+                "main_topics": [{
+                    "text": "The team agreed on a launch date.",
+                    "supporting_turn_ids": ["TURN_000002"],
+                }],
+                "important_points": [],
+                "decisions": [],
+                "problems_and_concerns": [],
+                "action_items": [],
+                "deadlines": [],
+                "unresolved_questions": [],
+                "supporting_evidence": [{"turn_id": "TURN_000002"}],
+            },
+        ]
+        app._global_summary_cache.clear()
+        recordings = [
+            {
+                "id": "meeting-a",
+                "title": "Planning",
+                "chat_available": True,
+                "status": "completed",
+            },
+            {
+                "id": "meeting-b",
+                "title": "Delivery",
+                "chat_available": True,
+                "status": "completed",
+            },
+            {
+                "id": "meeting-c",
+                "title": "Unprocessed",
+                "chat_available": False,
+                "status": "failed",
+                "status_label": "Processing failed",
+            },
+        ]
+        try:
+            with (
+                patch.object(
+                    app,
+                    "classify_query",
+                    return_value={"query_type": "general_meeting"},
+                ),
+                patch.object(app, "discover_recordings", return_value=recordings),
+                patch.object(
+                    app,
+                    "_global_search_indexes",
+                    return_value=indexes,
+                ),
+                patch.object(
+                    app,
+                    "summarize_full_meeting",
+                    side_effect=summaries,
+                ) as summarize,
+                patch.object(app, "retrieve_global_passages") as retrieve,
+                patch.object(app, "generate_answer") as generate,
+                patch.object(app, "load_recording") as load,
+            ):
+                result = app.chat(request)
+        finally:
+            app._global_summary_cache.clear()
+
+        self.assertEqual(summarize.call_count, 2)
+        self.assertEqual(
+            [call.args[0][0]["text"] for call in summarize.call_args_list],
+            [
+                "The project is underway.",
+                "The team agreed on a launch date.",
+            ],
+        )
+        self.assertEqual(
+            [call.kwargs["question"] for call in summarize.call_args_list],
+            ["What is the core of this meeting?"] * 2,
+        )
+        self.assertIn("### Planning", result["answer"])
+        self.assertIn("### Delivery", result["answer"])
+        self.assertNotIn("Project progress and launch planning.", result["answer"])
+        retrieve.assert_not_called()
+        generate.assert_not_called()
+        load.assert_not_called()
+        self.assertEqual(result["analysis_scope"], "all_processed_meetings")
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertEqual(
+            result["coverage"]["excluded_meetings"][0]["id"],
+            "meeting-c",
+        )
+        self.assertIn("Unprocessed (Processing failed)", result["answer"])
+        self.assertEqual(
+            {meeting["id"] for meeting in result["matched_meetings"]},
+            {"meeting-a", "meeting-b"},
+        )
+        self.assertEqual(
+            [source["speaker_name"] for source in result["sources"]],
+            ["Participant speaking", "Maya"],
+        )
+
+    def test_failed_global_summary_is_not_cached_so_user_can_retry(self):
+        request = app.ChatRequest(
+            question="What are all meetings about?",
+            scope="global",
+        )
+        recordings = [{
+            "id": "meeting-a",
+            "title": "Planning",
+            "chat_available": True,
+            "status": "completed",
+        }]
+        indexes = [{"meeting": {"id": "meeting-a", "title": "Planning"}}]
+        empty_summary = app._empty_meeting_summary()
+        failed = [{
+            "meeting_id": "meeting-a",
+            "meeting_title": "Planning",
+            "summary": empty_summary,
+            "error": "model failed",
+        }]
+        recovered = [{
+            "meeting_id": "meeting-a",
+            "meeting_title": "Planning",
+            "summary": empty_summary,
+        }]
+        app._global_summary_cache.clear()
+        try:
+            with (
+                patch.object(
+                    app,
+                    "classify_query",
+                    return_value={"query_type": "general_meeting"},
+                ),
+                patch.object(
+                    app,
+                    "_is_global_full_corpus_request",
+                    return_value=True,
+                ),
+                patch.object(app, "discover_recordings", return_value=recordings),
+                patch.object(app, "_global_search_indexes", return_value=indexes),
+                patch.object(
+                    app,
+                    "_build_global_corpus_turns",
+                    return_value=([], []),
+                ),
+                patch.object(
+                    app,
+                    "_summarize_global_meetings",
+                    side_effect=[failed, recovered],
+                ) as summarize,
+                patch.object(app, "_global_summary_source_ids", return_value=[]),
+                patch.object(app, "_global_sources_for_turn_ids", return_value=[]),
+            ):
+                first_result = app.chat(request)
+                second_result = app.chat(request)
+        finally:
+            app._global_summary_cache.clear()
+
+        self.assertIn("couldn't complete", first_result["answer"].lower())
+        self.assertEqual(second_result["summary_failures"], [])
+        self.assertEqual(summarize.call_count, 2)
+
+    def test_global_important_timestamps_request_uses_full_corpus(self):
+        for question in (
+            "Show me the important discussion timestamps.",
+            "What are the meetings and what is going on in each?",
+        ):
+            with self.subTest(question=question):
+                self.assertTrue(
+                    app._is_global_full_corpus_request(
+                        question,
+                        {"query_type": "general_meeting"},
+                    )
+                )
+
+    def test_global_summary_formatter_requires_supported_overview_and_points(self):
+        answer = app._format_global_meeting_summaries([{
+            "meeting_id": "meeting-a",
+            "meeting_title": "Planning",
+            "summary": {
+                "meeting_overview": "MODEL-ONLY CLAIM",
+                "_overview_supporting_turn_ids": [],
+                "main_topics": [{
+                    "text": "Another unsupported statement.",
+                    "supporting_turn_ids": [],
+                }],
+                "important_points": [],
+                "decisions": [],
+                "problems_and_concerns": [],
+                "action_items": [],
+                "deadlines": [],
+            },
+        }])
+
+        self.assertIn("No transcript-supported overview was produced.", answer)
+        self.assertNotIn("MODEL-ONLY CLAIM", answer)
+        self.assertNotIn("Another unsupported statement.", answer)
 
     def test_summary_chat_returns_structured_data_and_legacy_evidence_keys(self):
         request = app.ChatRequest(

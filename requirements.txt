@@ -12,6 +12,7 @@ faster-whisper
 # CUDA wheels before installing this file; see README.md.
 torch==2.8.0
 torchvision==0.23.0
+torchaudio==2.8.0
 
 # Embeddings and vector search
 sentence-transformers
