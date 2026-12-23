@@ -1,27 +1,33 @@
+"""Compatibility launcher for the backend ingestion worker."""
 
-"""One-shot entry point for indexing Zoho meeting recordings."""
+import os
+import sys
+import importlib.util
+from pathlib import Path
 
-from auto_main import process_pending_recordings
+os.environ["OMP_NUM_THREADS"] = "2"
+os.environ["MKL_NUM_THREADS"] = "2"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
+BACKEND_ROOT = Path(__file__).resolve().parent / "backend"
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
 
-# Set this to a positive number or "all" to process every unindexed recording.
-PROCESS_LIMIT: int | str = 8
-
-
-def main() -> int:
-    try:
-        results = process_pending_recordings(PROCESS_LIMIT)
-        succeeded = sum(result["status"] == "processed" for result in results)
-        failed = sum(result["status"] == "failed" for result in results)
-        print(f"[DONE] Processed {succeeded} recording(s); {failed} failed.")
-        return 1 if failed else 0
-    except KeyboardInterrupt:
-        print("\n[STOPPED] Processing was interrupted.")
-        return 130
-    except Exception as error:
-        print(f"[ERROR] {type(error).__name__}: {error}")
-        return 1
+BACKEND_MAIN_PATH = BACKEND_ROOT / "main.py"
+BACKEND_MAIN_SPEC = importlib.util.spec_from_file_location(
+    "_meetingiq_backend_main",
+    BACKEND_MAIN_PATH,
+)
+if BACKEND_MAIN_SPEC is None or BACKEND_MAIN_SPEC.loader is None:
+    raise ImportError("Unable to load the backend entry point")
+BACKEND_MAIN = importlib.util.module_from_spec(BACKEND_MAIN_SPEC)
+BACKEND_MAIN_SPEC.loader.exec_module(BACKEND_MAIN)
+backend_main = BACKEND_MAIN.main
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    arguments = sys.argv[1:]
+    if not arguments:
+        arguments = ["--watch"]
+    raise SystemExit(backend_main(arguments))

@@ -50,7 +50,7 @@ function mappingDescription(mapping) {
   ].join(" · ");
 }
 
-function SpeakerReviewView({ meeting, onClose }) {
+function SpeakerReviewView({ meeting, onClose, fetchImpl = fetch }) {
   const meetingId = meeting?.id;
   const [reviewData, setReviewData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -94,7 +94,10 @@ function SpeakerReviewView({ meeting, onClose }) {
     if (!meetingId) return undefined;
     const controller = new AbortController();
 
-    fetchSpeakerReview(meetingId, { signal: controller.signal })
+    fetchSpeakerReview(meetingId, {
+      signal: controller.signal,
+      fetchImpl,
+    })
       .then((result) => {
         setReviewData(result);
         setLoadError("");
@@ -110,7 +113,7 @@ function SpeakerReviewView({ meeting, onClose }) {
       });
 
     return () => controller.abort();
-  }, [meetingId, refreshVersion]);
+  }, [meetingId, refreshVersion, fetchImpl]);
 
   useEffect(() => {
     return () => {
@@ -264,6 +267,7 @@ function SpeakerReviewView({ meeting, onClose }) {
           editor.speakerId,
           draftMapping,
           sidecar.mapping_version,
+          { fetchImpl },
         );
         const inheritedCount = countInheritedTurns(
           editor.speakerId,
@@ -279,6 +283,7 @@ function SpeakerReviewView({ meeting, onClose }) {
           editor.turnId,
           draftMapping,
           sidecar.mapping_version,
+          { fetchImpl },
         );
         setNotice(`Saved turn override for ${editor.turnId}.`);
       }
@@ -321,6 +326,7 @@ function SpeakerReviewView({ meeting, onClose }) {
           reason: removalReason.trim(),
           expectedMappingVersion: sidecar.mapping_version,
         },
+        { fetchImpl },
       );
       setPendingRemoval(null);
       setNotice(`Removed the override for ${pendingRemoval.turnId}.`);
@@ -353,6 +359,7 @@ function SpeakerReviewView({ meeting, onClose }) {
           reason: revalidationReason.trim(),
           expectedMappingVersion: sidecar.mapping_version,
         },
+        { fetchImpl },
       );
       setRevalidationConfirmed(false);
       setRevalidationReason("");

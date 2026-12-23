@@ -1,0 +1,16 @@
+{
+  "utterances": [
+    {
+      "startTime": 10.2,
+      "endTime": 13.0,
+      "speakerName": "Speaker 1",
+      "text": "We should review the launch budget."
+    },
+    {
+      "startTime": 13.1,
+      "endTime": 15.0,
+      "speakerName": "Speaker 2",
+      "text": "I will send the draft."
+    }
+  ]
+}

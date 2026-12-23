@@ -1,0 +1,26 @@
+[Unit]
+Description=MeetingIQ Zoho ingestion and GPU processing worker
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/meetingiq-scratch /mnt/meetingiq-model-cache
+
+[Service]
+Type=simple
+User=meetingiq
+Group=meetingiq
+WorkingDirectory=/opt/meetingiq/backend
+EnvironmentFile=/etc/meetingiq/worker.env
+ExecStart=/opt/meetingiq/.venv/bin/python /opt/meetingiq/backend/main.py --watch
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=180
+KillSignal=SIGINT
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/meetingiq-scratch /mnt/meetingiq-model-cache
+
+[Install]
+WantedBy=multi-user.target

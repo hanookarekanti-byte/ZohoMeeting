@@ -1,0 +1,25 @@
+[Unit]
+Description=MeetingIQ FastAPI application
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/mnt/meetingiq-scratch /mnt/meetingiq-model-cache
+
+[Service]
+Type=simple
+User=meetingiq
+Group=meetingiq
+WorkingDirectory=/opt/meetingiq/backend
+EnvironmentFile=/etc/meetingiq/api.env
+ExecStart=/opt/meetingiq/.venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8001 --workers 1
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/meetingiq-scratch /mnt/meetingiq-model-cache
+
+[Install]
+WantedBy=multi-user.target

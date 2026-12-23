@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { getSpeakerDisplayLabel } from "./speakerLabel.js";
 
-test("shows a real name only for a verified identity", () => {
+test("shows transcript names and verified identities without exposing generated labels", () => {
   assert.equal(
     getSpeakerDisplayLabel({
       speaker_id: "SPEAKER_00",
@@ -18,14 +18,26 @@ test("shows a real name only for a verified identity", () => {
       identity_status: "UNVERIFIED",
       participant_name: "Unverified Candidate",
     }),
-    "SPEAKER_01",
+    "Participant speaking",
+  );
+  assert.equal(
+    getSpeakerDisplayLabel({ speaker_name: "Speaker 4", speaker_id: "SPEAKER_03" }),
+    "Participant speaking",
+  );
+  assert.equal(
+    getSpeakerDisplayLabel({ speaker_name: "SPEAKER_03" }),
+    "Participant speaking",
+  );
+  assert.equal(
+    getSpeakerDisplayLabel({ speaker_name: "Malavika" }),
+    "Malavika",
   );
 });
 
-test("uses the speaker ID when older source objects lack identity fields", () => {
+test("uses a neutral label when source identity is unavailable", () => {
   assert.equal(
     getSpeakerDisplayLabel({ speaker_id: "SPEAKER_02" }),
-    "SPEAKER_02",
+    "Participant speaking",
   );
-  assert.equal(getSpeakerDisplayLabel({}), "UNKNOWN");
+  assert.equal(getSpeakerDisplayLabel({}), "Participant speaking");
 });
